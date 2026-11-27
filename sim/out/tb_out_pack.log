@@ -1,0 +1,18 @@
+job O=14: 196 pixels -> 49 words, mode 0, stalls in/out = 100/100%
+job O=14: 196 pixels -> 49 words, mode 1, stalls in/out = 70/60%
+job O=14: 196 pixels -> 49 words, mode 2, stalls in/out = 100/20%
+job O=19: 361 pixels -> 91 words, mode 0, stalls in/out = 100/100%
+job O=19: 361 pixels -> 91 words, mode 1, stalls in/out = 50/50%
+job O=19: 361 pixels -> 91 words, mode 2, stalls in/out = 90/30%
+job O=1: 1 pixels -> 1 words, mode 0, stalls in/out = 100/100%
+job O=1: 1 pixels -> 1 words, mode 1, stalls in/out = 50/50%
+job O=2: 4 pixels -> 1 words, mode 2, stalls in/out = 100/100%
+job O=3: 9 pixels -> 3 words, mode 1, stalls in/out = 100/100%
+job O=5: 25 pixels -> 7 words, mode 2, stalls in/out = 40/70%
+job O=7: 49 pixels -> 13 words, mode 0, stalls in/out = 60/60%
+job O=17: 289 pixels -> 73 words, mode 1, stalls in/out = 100/100%
+job O=63: 3969 pixels -> 993 words, mode 0, stalls in/out = 100/100%
+job O=63: 3969 pixels -> 993 words, mode 2, stalls in/out = 60/40%
+job O=16: 256 pixels -> 64 words, mode 1, stalls in/out = 80/100%
+TB_OUT_PACK PASS (7867 cycles)
+tb/tb_out_pack.v:248: $finish called at 62932000 (1ps)

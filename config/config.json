@@ -1,0 +1,114 @@
+{
+  "DESIGN_NAME": "conv_accel",
+  "VERILOG_FILES": [
+    "dir::../rtl/rescale.v",
+    "dir::../rtl/in_unpack.v",
+    "dir::../rtl/out_pack.v",
+    "dir::../rtl/pe.v",
+    "dir::../rtl/sys_array.v",
+    "dir::../rtl/kern_mem.v",
+    "dir::../rtl/img_mem.v",
+    "dir::../rtl/tile_feeder.v",
+    "dir::../rtl/out_buf.v",
+    "dir::../rtl/ctrl_job.v",
+    "dir::../rtl/conv_accel.v"
+  ],
+  "CLOCK_PORT": "clk",
+  "CLOCK_PERIOD": 22,
+  "VDD_NETS": [
+    "vccd1"
+  ],
+  "GND_NETS": [
+    "vssd1"
+  ],
+  "MACROS": {
+    "sky130_sram_1kbyte_1rw1r_32x256_8": {
+      "gds": [
+        "pdk_dir::libs.ref/sky130_sram_macros/gds/sky130_sram_1kbyte_1rw1r_32x256_8.gds"
+      ],
+      "lef": [
+        "pdk_dir::libs.ref/sky130_sram_macros/lef/sky130_sram_1kbyte_1rw1r_32x256_8.lef"
+      ],
+      "lib": {
+        "*": [
+          "dir::lib/sky130_sram_1kbyte_1rw1r_32x256_8_TT_1p8V_25C.lib"
+        ]
+      },
+      "nl": [
+        "pdk_dir::libs.ref/sky130_sram_macros/verilog/sky130_sram_1kbyte_1rw1r_32x256_8.v"
+      ],
+      "instances": {
+        "u_kern_mem.u_sram": {
+          "location": [
+            80,
+            80
+          ],
+          "orientation": "N"
+        },
+        "u_out_buf.u_sram": {
+          "location": [
+            80,
+            660
+          ],
+          "orientation": "N"
+        }
+      }
+    },
+    "sky130_sram_2kbyte_1rw1r_32x512_8": {
+      "gds": [
+        "pdk_dir::libs.ref/sky130_sram_macros/gds/sky130_sram_2kbyte_1rw1r_32x512_8.gds"
+      ],
+      "lef": [
+        "pdk_dir::libs.ref/sky130_sram_macros/lef/sky130_sram_2kbyte_1rw1r_32x512_8.lef"
+      ],
+      "lib": {
+        "*": [
+          "dir::lib/sky130_sram_2kbyte_1rw1r_32x512_8_TT_1p8V_25C.lib"
+        ]
+      },
+      "nl": [
+        "pdk_dir::libs.ref/sky130_sram_macros/verilog/sky130_sram_2kbyte_1rw1r_32x512_8.v"
+      ],
+      "instances": {
+        "u_img_mem.u_bank0": {
+          "location": [
+            740,
+            80
+          ],
+          "orientation": "N"
+        },
+        "u_img_mem.u_bank1": {
+          "location": [
+            740,
+            660
+          ],
+          "orientation": "N"
+        }
+      }
+    }
+  },
+  "FP_SIZING": "absolute",
+  "DIE_AREA": [
+    0,
+    0,
+    2000,
+    1400
+  ],
+  "CORE_AREA": [
+    20,
+    20,
+    1980,
+    1380
+  ],
+  "PL_TARGET_DENSITY_PCT": 40,
+  "PDN_MACRO_CONNECTIONS": [
+    "u_kern_mem.u_sram vccd1 vssd1 vccd1 vssd1",
+    "u_out_buf.u_sram vccd1 vssd1 vccd1 vssd1",
+    "u_img_mem.u_bank0 vccd1 vssd1 vccd1 vssd1",
+    "u_img_mem.u_bank1 vccd1 vssd1 vccd1 vssd1"
+  ],
+  "RUN_LINTER": false,
+  "MAX_TRANSITION_CONSTRAINT": 0.5,
+  "PL_RESIZER_DESIGN_OPTIMIZATIONS": true,
+  "RUN_KLAYOUT_RENDER": false
+}

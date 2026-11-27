@@ -1,0 +1,29 @@
+job N=64 K=3 (O=62)
+  tile (oy0=0, ox0=0): active 8 x 8, en/drain_ready 100/100%
+  tile (oy0=8, ox0=16): active 8 x 8, en/drain_ready 90/50%
+  tile (oy0=56, ox0=56): active 6 x 6, en/drain_ready 70/30%
+  tile (oy0=24, ox0=0): active 8 x 8, en/drain_ready 100/10%
+job N=64 K=16 (O=49)
+  tile (oy0=0, ox0=0): active 8 x 8, en/drain_ready 100/100%
+  tile (oy0=40, ox0=40): active 8 x 8, en/drain_ready 80/60%
+  tile (oy0=48, ox0=40): active 1 x 8, en/drain_ready 90/90%
+  tile (oy0=48, ox0=48): active 1 x 1, en/drain_ready 100/40%
+job N=16 K=16 (O=1)
+  tile (oy0=0, ox0=0): active 1 x 1, en/drain_ready 100/100%
+  tile (oy0=0, ox0=0): active 1 x 1, en/drain_ready 60/30%
+job N=16 K=3 (O=14)
+  tile (oy0=0, ox0=0): active 8 x 8, en/drain_ready 100/100%
+  tile (oy0=8, ox0=0): active 6 x 8, en/drain_ready 80/70%
+  tile (oy0=0, ox0=8): active 8 x 6, en/drain_ready 80/70%
+  tile (oy0=8, ox0=8): active 6 x 6, en/drain_ready 60/50%
+job N=23 K=16 (O=8)
+  tile (oy0=0, ox0=0): active 8 x 8, en/drain_ready 100/100%
+job N=16 K=2 (O=15)
+  tile (oy0=0, ox0=0): active 8 x 8, en/drain_ready 100/100%
+  tile (oy0=8, ox0=8): active 7 x 7, en/drain_ready 50/50%
+job N=40 K=8 (O=33)
+  tile (oy0=16, ox0=24): active 8 x 8, en/drain_ready 85/60%
+job N=37 K=5 (O=33)
+  tile (oy0=24, ox0=24): active 8 x 8, en/drain_ready 100/80%
+TB_SYS_ARRAY PASS (4831 cycles)
+tb/tb_sys_array.v:359: $finish called at 38644000 (1ps)

@@ -1,0 +1,3 @@
+tb_rescale: 2219 input beats generated
+TB_RESCALE PASS (2219 beats, 8404 cycles)
+tb/tb_rescale.v:290: $finish called at 67228000 (1ps)

@@ -1,0 +1,6 @@
+[TB] Starting Job 1: N=16, K=3, O=14, M=25, S=8 (in_words=67, out_words=49, stalls=1)
+[FAIL] Job 1 watchdog timeout! tx=66/67, rx=0/49, done=0
+[TB] Finished Job 1 (errors so far = 1)
+[TB] Starting Job 2: N=19, K=7, O=13, M=13, S=9 (in_words=104, out_words=43, stalls=1)
+[FAIL] Timeout waiting for ready on Job 2
+tb/tb_conv_accel.v:235: $finish called at 2550095000 (1ps)

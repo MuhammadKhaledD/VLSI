@@ -1,0 +1,10 @@
+job N=16 K=3: 3 kernel + 64 image words, in_valid 100%, read requests 100%
+job N=19 K=7: 13 kernel + 91 image words, in_valid 60%, read requests 60%
+job N=64 K=16: 64 kernel + 1024 image words, in_valid 80%, read requests 100%
+job N=17 K=2: 1 kernel + 73 image words, in_valid 30%, read requests 50%
+job N=23 K=5: 7 kernel + 133 image words, in_valid 100%, read requests 30%
+job N=61 K=11: 31 kernel + 931 image words, in_valid 50%, read requests 100%
+job N=16 K=16: 64 kernel + 64 image words, in_valid 100%, read requests 100%
+job N=64 K=2: 1 kernel + 1024 image words, in_valid 70%, read requests 70%
+TB_MEM PASS (14693 cycles)
+tb/tb_mem.v:444: $finish called at 146930000 (1ps)
