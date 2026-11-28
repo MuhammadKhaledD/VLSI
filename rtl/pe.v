@@ -16,8 +16,9 @@
 // Drain    (en &&  drain_en): acc_r <= acc_n   (one row down per enabled cycle)
 // en = 0 freezes every register of the PE.
 //
-// Reset (ACCEL_RST_SENS) clears valid/clr bits and the accumulator; the
-// w_out / p_out data registers carry no reset.
+// Reset (ACCEL_RST_SENS) clears only the valid/clr bits.  The data registers
+// (w_out, p_out, acc_r) carry no reset: acc_r is unknown until the first tap of
+// a tile (w_clr) overwrites it, and it is only read by the drain that follows.
 // ============================================================================
 `ifndef ACCEL_DEFS_VH
 `include "accel_defs.vh"
@@ -49,28 +50,50 @@ module pe (
     wire [`WGT_W+`PIX_W-1:0] prod = w_in * p_in;      // 16-bit unsigned product
     wire                     mac  = w_valid & p_valid;
 
+    // Adder operand: the old sum, forced to 0 by w_clr.  In synthesis this is
+    // an explicit library AND gate (X = ~A_N & B) on every bit.  Left to the
+    // optimiser, the clear gets folded into XOR-like logic that still reads
+    // acc_r; that is correct for 0/1 but never resolves the unreset X in
+    // gate-level simulation.  An instantiated cell cannot be looked through.
+    wire [`ACC_W-1:0] acc_base;
+`ifdef SYNTHESIS
+    genvar b;
+    generate
+        for (b = 0; b < `ACC_W; b = b + 1) begin : g_base
+            (* keep *) sky130_fd_sc_hd__and2b_1 u_clr (
+                .A_N(w_clr), .B(acc_r[b]), .X(acc_base[b])
+            );
+        end
+    endgenerate
+`else
+    assign acc_base = w_clr ? {`ACC_W{1'b0}} : acc_r;
+
+    // simulation only: make the unknown power-up value explicit
+    initial acc_r = {`ACC_W{1'bx}};
+`endif
+
+    // control: valid / clear bits, reset
     always @(`ACCEL_RST_SENS) begin
         if (!rst_n) begin
             w_valid_out <= 1'b0;
             w_clr_out   <= 1'b0;
             p_valid_out <= 1'b0;
-            acc_r       <= {`ACC_W{1'b0}};
         end else if (en) begin
             w_valid_out <= w_valid;
             w_clr_out   <= w_clr;
             p_valid_out <= p_valid;
-            if (drain_en)
-                acc_r <= acc_n;
-            else if (mac)
-                acc_r <= w_clr ? {8'd0, prod} : (acc_r + {8'd0, prod});
         end
     end
 
-    // data pass-through registers: no reset
+    // datapath: pass-through registers and accumulator, no reset
     always @(posedge clk) begin
         if (en) begin
             w_out <= w_in;
             p_out <= p_in;
+            if (drain_en)
+                acc_r <= acc_n;
+            else if (mac)
+                acc_r <= acc_base + {8'd0, prod};
         end
     end
 
