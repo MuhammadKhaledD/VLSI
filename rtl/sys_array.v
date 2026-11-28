@@ -27,6 +27,11 @@
 // drain_ready can stall at any time without losing data.  drain_done is a
 // 1-cycle pulse in the cycle after the 16th beat was accepted.
 // While draining, the global `en` is ignored (the array shifts only on accept).
+//
+// Clock gating: each PE row has its own integrated clock gate.  The row clock
+// runs while `en`, a drain, or reset is active.  The PE enables are unchanged,
+// so the gate only removes edges on which no PE register could change.  The
+// drain sequencer below stays on the free-running clk.
 // ============================================================================
 `ifndef ACCEL_DEFS_VH
 `include "accel_defs.vh"
@@ -95,6 +100,9 @@ module sys_array (
         end
     end
 
+    // enable of the row clock gates: a superset of the cycles in which pe_en is 1
+    wire cg_en = en | pe_drain | ~rst_n;
+
     // ---- interconnect (flattened) ------------------------------------------------------
     // horizontal: node (r,c) = input of PE(r,c); node (r,COLS) is the unused east end
     wire [ROWS*(COLS+1)*`WGT_W-1:0] wh_d;
@@ -119,9 +127,21 @@ module sys_array (
         end
 
         for (r = 0; r < ROWS; r = r + 1) begin : g_row
+            // latch-based clock gate: the enable is captured while clk is low
+            wire row_clk;
+`ifdef SYNTHESIS
+            (* keep *) sky130_fd_sc_hd__dlclkp_1 u_icg (
+                .CLK(clk), .GATE(cg_en), .GCLK(row_clk)
+            );
+`else
+            reg cg_lat;
+            always @* if (!clk) cg_lat = cg_en;
+            assign row_clk = clk & cg_lat;
+`endif
+
             for (c = 0; c < COLS; c = c + 1) begin : g_col
                 pe u_pe (
-                    .clk         (clk),
+                    .clk         (row_clk),
                     .rst_n       (rst_n),
                     .en          (pe_en),
                     .drain_en    (pe_drain),
