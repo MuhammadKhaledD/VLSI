@@ -1,0 +1,88 @@
+# ==============================================================================
+# CMPG307 VLSI Course Project — Convolution Accelerator
+#
+# Tracked / required project files (MUST NOT be ignored):
+#   - rtl/              : Verilog-2005 RTL sources + rtl/files.f
+#   - tb/, tests/       : Testbenches and tests (*.in inputs, *.exp expected)
+#   - model/, scripts/  : Gold model (gold.py), checker (check.py), proofs
+#   - config/           : config/config.json and config/lib/*.lib (fixed SRAM libs)
+#   - final/            : Copy of submitted runs/<tag>/final/ (netlist, GDS, metrics)
+#   - docs/             : Design document (docs/design.md) and figures
+# ==============================================================================
+
+# --- Simulation builds, executables, logs, and outputs (Icarus Verilog / GTKWave) ---
+*.vvp
+*.out
+a.out
+sim/out/
+sim/build/
+build/
+obj_dir/
+*.vcd
+*.vcd.hier
+*.fst
+*.lxt
+*.lxt2
+*.ghw
+*.dump
+
+# --- LibreLane 3.0.14 / OpenLane / OpenROAD flow runs ---
+# Ignore intermediate flow run directories (whether at repo root or under config/)
+runs/
+**/runs/
+tmp/
+**/tmp/
+.ciel/
+.volare/
+
+# --- Standalone EDA tool logs, reports, and scratch artifacts ---
+*.log
+*.rpt
+*.ext
+*.res.ext
+*.al
+*.sim
+*.nodes
+*.nets
+*.pl
+*.scl
+*.wts
+*.route
+*.lyrdb
+*.rdb
+comp.out
+*.bak
+
+# --- Python caches & virtual environments ---
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+env/
+
+# --- Submission & distribution archives (e.g. <team ID>.zip) ---
+*.zip
+*.tar.gz
+*.tgz
+
+# --- OS, WSL, and Editor metadata ---
+# Matches both Windows ":Zone.Identifier" and WSL UTF-8 U+F03A Zone.Identifier ADS files
+*Zone.Identifier
+.DS_Store
+._*
+Thumbs.db
+desktop.ini
+*.swp
+*.swo
+*~
+.vscode/
+.idea/
+
+# --- Always keep submitted final/ artifacts un-ignored ---
+!/final/
+!/final/**
