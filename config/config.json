@@ -1,4 +1,11 @@
 {
+  "meta": {
+    "version": 1,
+    "flow": "Classic",
+    "substituting_steps": {
+      "KLayout.Render": null
+    }
+  },
   "DESIGN_NAME": "conv_accel",
   "VERILOG_FILES": [
     "dir::../rtl/rescale.v",
@@ -107,11 +114,12 @@
     "u_img_mem.u_bank0 vccd1 vssd1 vccd1 vssd1",
     "u_img_mem.u_bank1 vccd1 vssd1 vccd1 vssd1"
   ],
-  "RUN_LINTER": false,
+  "RUN_LINTER": true,
+  "LINTER_DEFINES": ["SYNTHESIS"],
   "SYNTH_STRATEGY": "AREA 0",
   "SYNTH_ABC_BUFFERING": true,
   "MAX_FANOUT_CONSTRAINT": 8,
   "MAX_TRANSITION_CONSTRAINT": 0.5,
   "PL_RESIZER_DESIGN_OPTIMIZATIONS": true,
-  "RUN_KLAYOUT_RENDER": false
+  "DRT_ANTENNA_REPAIR_ITERS": 8
 }
