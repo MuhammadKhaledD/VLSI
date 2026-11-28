@@ -108,6 +108,9 @@
     "u_img_mem.u_bank1 vccd1 vssd1 vccd1 vssd1"
   ],
   "RUN_LINTER": false,
+  "SYNTH_STRATEGY": "AREA 0",
+  "SYNTH_ABC_BUFFERING": true,
+  "MAX_FANOUT_CONSTRAINT": 8,
   "MAX_TRANSITION_CONSTRAINT": 0.5,
   "PL_RESIZER_DESIGN_OPTIMIZATIONS": true,
   "RUN_KLAYOUT_RENDER": false
