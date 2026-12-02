@@ -27,8 +27,8 @@
 //   of the next item is requested as soon as it differs from the captured one.
 //   Request (grant at E0, capture at E1, no rsp_valid needed): rqv held until
 //   rq_ready, then infl for one cycle, then capv = 1.  Hits are tag compares.
-// Weights: one 8-bit pin; a kern_mem read is issued only when the pin is free
-//   or consumed this cycle (2 cycles per weight).
+// Weights: two-entry elastic queue. kern_mem accepts one read each cycle;
+//   the response is tagged and queued so an array stall cannot lose a weight.
 //
 // tile_start (pulse) latches the job size and starts the tile.
 // ============================================================================
@@ -76,11 +76,13 @@ module tile_feeder (
     reg        ds_r;
 
     // ---- weight engine -----------------------------------------------------------------
-    reg        wp_v, wp_clr;
-    reg [8:0]  wp_t;
-    reg [7:0]  wdata;
-    reg        w_infl, wq_clr;
-    reg [8:0]  wq_t;
+    reg [7:0]  wdata_q0, wdata_q1;
+    reg [8:0]  wtag_q0, wtag_q1;
+    reg        wclr_q0, wclr_q1;
+    reg        whead;
+    reg [1:0]  wcount;
+    reg        wreq_pending, wreq_clr;
+    reg [8:0]  wreq_tag;
     reg [8:0]  wl_t;             // global index of the next real weight to read
     reg [7:0]  waddr;            // its kernel index
     reg [4:0]  wkc;              // its tap column
@@ -92,20 +94,25 @@ module tile_feeder (
     wire [7:0] col_match;
 
     wire virt  = (ts < 5'd7) || (t >= kl_q);
-    wire w_hit = wp_v && (wp_t == t);
+    wire w_hit = (wcount != 2'd0) &&
+                 (whead ? (wtag_q1 == t) : (wtag_q0 == t));
     wire w_rdy = virt || w_hit;
     wire en    = run && (&col_ready) && w_rdy;
-    wire cons_w   = en && w_hit;
-    wire w_issue  = run && !w_infl && (w_left != 9'd0) && (!wp_v || cons_w);
+    wire cons_w = en && w_hit;
+    // Reserve queue space for the response arriving now, then account for
+    // the item consumed now. A new request is allowed only if its next-cycle
+    // response will still have a free slot.
+    wire [2:0] w_reserved = {1'b0, wcount} + wreq_pending - cons_w;
+    wire w_issue = run && (w_left != 9'd0) && (w_reserved < 3'd2);
 
     assign rd_req = w_issue;
     assign rd_idx = waddr;
 
     wire w_pin_v = run && w_hit;
     assign arr_en      = en;
-    assign arr_w_in    = {8{wdata}};
+    assign arr_w_in    = {8{whead ? wdata_q1 : wdata_q0}};
     assign arr_w_valid = {8{w_pin_v}};
-    assign arr_w_clr   = {8{w_pin_v & wp_clr}};
+    assign arr_w_clr   = {8{w_pin_v & (whead ? wclr_q1 : wclr_q0)}};
     assign drain_start = ds_r;
     assign busy        = run | ds_r;
 
@@ -117,18 +124,14 @@ module tile_feeder (
             t      <= 9'd0;
             ts     <= 5'd0;
             ds_r   <= 1'b0;
-            wp_v   <= 1'b0;
-            w_infl <= 1'b0;
-            w_left <= 9'd0;
+            w_left       <= 9'd0;
         end else begin
             ds_r <= 1'b0;
             if (tile_start) begin
                 run     <= 1'b1;
                 t       <= 9'd0;
                 ts      <= 5'd0;
-                wp_v    <= 1'b0;
-                w_infl  <= 1'b0;
-                w_left  <= cfg_k * cfg_k;
+                w_left       <= cfg_k * cfg_k;
             end else begin
                 if (run && en) begin
                     t  <= t + 9'd1;
@@ -138,23 +141,25 @@ module tile_feeder (
                         ds_r <= 1'b1;
                     end
                 end
-                if (w_issue) begin
-                    w_infl <= 1'b1;
-                    w_left <= w_left - 9'd1;
-                end
-                if (w_infl) begin
-                    w_infl <= 1'b0;
-                    wp_v   <= 1'b1;
-                end else if (cons_w) begin
-                    wp_v <= 1'b0;
-                end
+                if (w_issue) w_left <= w_left - 9'd1;
             end
         end
     end
 
-    // weight pointers and data registers
-    always @(posedge clk) begin
-        if (tile_start) begin
+    // weight pointers and two-entry response queue
+    always @(`ACCEL_RST_SENS) begin
+        if (!rst_n) begin
+            wcount       <= 2'd0;
+            whead        <= 1'b0;
+            wreq_pending <= 1'b0;
+            wl_t         <= 9'd0;
+            waddr        <= 8'd0;
+            wkc          <= 5'd0;
+            w_first      <= 1'b0;
+        end else if (tile_start) begin
+            wcount       <= 2'd0;
+            whead        <= 1'b0;
+            wreq_pending <= 1'b0;
             k_q     <= cfg_k;
             n_q     <= cfg_n;
             l_q     <= cfg_k + 5'd7;
@@ -166,9 +171,10 @@ module tile_feeder (
             wkc     <= cfg_k - 5'd1;
             w_first <= 1'b1;
         end else begin
+            wreq_pending <= w_issue;
             if (w_issue) begin
-                wq_t    <= wl_t;
-                wq_clr  <= w_first;
+                wreq_tag <= wl_t;
+                wreq_clr <= w_first;
                 w_first <= 1'b0;
                 if (wkc == 5'd0) begin
                     wl_t  <= wl_t + 9'd8;                       // next phase, first real tap
@@ -180,11 +186,34 @@ module tile_feeder (
                     wkc   <= wkc - 5'd1;
                 end
             end
-            if (w_infl) begin
-                wdata  <= rd_wgt;
-                wp_t   <= wq_t;
-                wp_clr <= wq_clr;
-            end
+            // Enqueue the one-cycle SRAM response. Simultaneous dequeue and
+            // enqueue is supported, including replacement of the head item.
+            case ({wreq_pending, cons_w})
+                2'b10: begin
+                    if ((wcount == 2'd0 && !whead) || (wcount == 2'd1 && whead)) begin
+                        wdata_q0 <= rd_wgt; wtag_q0 <= wreq_tag; wclr_q0 <= wreq_clr;
+                    end else begin
+                        wdata_q1 <= rd_wgt; wtag_q1 <= wreq_tag; wclr_q1 <= wreq_clr;
+                    end
+                    wcount <= wcount + 2'd1;
+                end
+                2'b01: begin
+                    whead <= ~whead;
+                    wcount <= wcount - 2'd1;
+                end
+                2'b11: begin
+                    // Pop the old head and append the arriving response.
+                    // At occupancy 1 the new item reuses the old tail; at
+                    // occupancy 2 it reuses the slot just popped.
+                    if ((wcount == 2'd1 && whead) || (wcount == 2'd2 && !whead)) begin
+                        wdata_q0 <= rd_wgt; wtag_q0 <= wreq_tag; wclr_q0 <= wreq_clr;
+                    end else begin
+                        wdata_q1 <= rd_wgt; wtag_q1 <= wreq_tag; wclr_q1 <= wreq_clr;
+                    end
+                    whead <= ~whead;
+                end
+                default: begin end
+            endcase
         end
     end
 
