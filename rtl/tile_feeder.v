@@ -93,6 +93,51 @@ module tile_feeder (
     wire [7:0] col_ready;
     wire [7:0] col_match;
 
+    // ------------------------------------------------------------------
+    // Simulation-only stall counters (S3 baseline)
+    // ------------------------------------------------------------------
+    `ifndef SYNTHESIS
+        integer sim_pixel_miss_cycles;
+        integer sim_weight_miss_cycles;
+        integer sim_feed_cycles;
+
+        always @(posedge clk) begin
+            if (!rst_n) begin
+                sim_pixel_miss_cycles  <= 0;
+                sim_weight_miss_cycles <= 0;
+                sim_feed_cycles        <= 0;
+            end else if (tile_start) begin
+                sim_pixel_miss_cycles  <= 0;
+                sim_weight_miss_cycles <= 0;
+                sim_feed_cycles        <= 0;
+            end else if (run) begin
+                if (!( &col_ready))
+                    sim_pixel_miss_cycles <= sim_pixel_miss_cycles + 1;
+
+                else if (!w_rdy)
+                    sim_weight_miss_cycles <= sim_weight_miss_cycles + 1;
+
+                else if (en)
+                    sim_feed_cycles <= sim_feed_cycles + 1;
+            end
+        end
+    `endif
+
+
+    `ifndef SYNTHESIS
+    always @(posedge clk) begin
+        if (rst_n && ds_r) begin
+            $display(
+                "[FEEDER] pixel_miss=%0d weight_miss=%0d feed=%0d",
+                sim_pixel_miss_cycles,
+                sim_weight_miss_cycles,
+                sim_feed_cycles
+            );
+        end
+    end
+    `endif
+
+
     wire virt  = (ts < 5'd7) || (t >= kl_q);
     wire w_hit = (wcount != 2'd0) &&
                  (whead ? (wtag_q1 == t) : (wtag_q0 == t));
@@ -218,84 +263,260 @@ module tile_feeder (
     end
 
     // ---- pixel columns ---------------------------------------------------------------------
+
+    // Shared horizontal address calculation for the first real pixel
+    // of every following row.
+    wire [6:0] prefetch_span_end_col =
+        {1'b0, ox0_q} + {2'b00, l_q} - 7'd1;
+
+    wire [6:0] prefetch_first_col =
+        (prefetch_span_end_col < n_q) ?
+        prefetch_span_end_col : (n_q - 7'd1);
+
+    // Last output-row coordinate for the current tile.
+    wire [6:0] prefetch_last_y_base =
+        {1'b0, oy0_q} + {2'b00, k_q} - 7'd1;
+
     genvar c;
     generate
         for (c = 0; c < 8; c = c + 1) begin : g_col
             localparam [2:0] CC = c;
 
-            reg [8:0] lt;                 // next item to load
+            reg [8:0] lt;
             reg [4:0] kr;
             reg [4:0] tau;
+
             reg       pv;
             reg [7:0] pin;
-            reg       rqv, infl, capv;
+
+            // Request / incoming-word state.
+            reg       rqv;
+            reg       infl;
+            reg       capv;
             reg [5:0] cy;
             reg [3:0] cwx;
 
-            wire [10:0] tc      = {2'b00, t} - {8'd0, CC};
-            wire        in_rng  = run && !tc[10] && (tc < {2'b00, kl_q});
-            wire [10:0] pin_idx = {2'b00, lt} - 11'd1;
-            wire        match   = pv && (pin_idx == tc);
+            // NEW: private current-word buffer.
+            // img_mem's cap_r is the second (incoming) word buffer.
+            reg [31:0] cur_word;
+            reg        curv;
+            reg [5:0]  cur_y;
+            reg [3:0]  cur_wx;
 
-            wire [6:0]  y    = {1'b0, oy0_q} + {4'd0, CC} + {2'b00, kr};
-            wire [4:0]  x    = l_q - 5'd1 - tau;
-            wire [6:0]  col  = {1'b0, ox0_q} + {2'b00, x};
-            wire        real_px = (y < n_q) && (col < n_q);
-            wire [3:0]  wx   = col[5:2];
-            wire [1:0]  lane = col[1:0];
-            wire        hit  = capv && (cy == y[5:0]) && (cwx == wx);
-            wire        avail = (lt < kl_q) && (!real_px || hit);
+            wire [10:0] tc =
+                {2'b00, t} - {8'd0, CC};
 
-            wire [31:0] capw = rsp_data[32*CC +: 32];
-            wire [7:0]  lbyte = (lane == 2'd0) ? capw[7:0]   :
-                                (lane == 2'd1) ? capw[15:8]  :
-                                (lane == 2'd2) ? capw[23:16] : capw[31:24];
+            wire in_rng =
+                run && !tc[10] && (tc < {2'b00, kl_q});
 
-            wire consumed = en && match;
-            wire can_load = run && avail && (!pv || consumed);
-            wire need_req = run && (lt < kl_q) && real_px && !hit && !rqv && !infl;
-            wire granted  = rqv && rq_ready[CC];
+            wire [10:0] pin_idx =
+                {2'b00, lt} - 11'd1;
 
-            assign col_ready[CC] = !in_rng || match;
-            assign col_match[CC] = match;
-            assign rq_valid[CC]  = rqv;
-            assign rq_y[6*CC +: 6]  = cy;
-            assign rq_wx[4*CC +: 4] = cwx;
-            assign arr_p_in[8*CC +: 8] = pin;
-            assign arr_p_valid[CC]     = run && match;
+            wire match =
+                pv && (pin_idx == tc);
+
+            wire [6:0] y =
+                {1'b0, oy0_q} + {4'd0, CC} + {2'b00, kr};
+
+            wire [4:0] x =
+                l_q - 5'd1 - tau;
+
+            wire [6:0] col =
+                {1'b0, ox0_q} + {2'b00, x};
+
+            wire real_px =
+                (y < n_q) && (col < n_q);
+
+            wire [3:0] wx =
+                col[5:2];
+
+            wire [1:0] lane =
+                col[1:0];
+
+            // Match the requested item against either of the two buffers.
+            wire cur_hit =
+                curv &&
+                (cur_y == y[5:0]) &&
+                (cur_wx == wx);
+
+            wire cap_hit =
+                capv &&
+                (cy == y[5:0]) &&
+                (cwx == wx);
+
+            wire [31:0] capw =
+                rsp_data[32*CC +: 32];
+
+            wire [31:0] source_word =
+                cur_hit ? cur_word : capw;
+
+            wire [7:0] lbyte =
+                (lane == 2'd0) ? source_word[7:0]   :
+                (lane == 2'd1) ? source_word[15:8]  :
+                (lane == 2'd2) ? source_word[23:16] :
+                                 source_word[31:24];
+
+            wire avail =
+                (lt < kl_q) &&
+                (!real_px || cur_hit || cap_hit);
+
+            wire consumed =
+                en && match;
+
+            wire can_load =
+                run && avail && (!pv || consumed);
+
+            // Promote the incoming word as soon as it is needed.
+            // This operation does not consume lt and does not depend on en.
+            wire promote =
+                run &&
+                (lt < kl_q) &&
+                real_px &&
+                cap_hit;
+
+            // The next word in the descending-x stream is either:
+            //   1) wx - 1 in the same row, or
+            //   2) the first real word in the following row.
+            wire [6:0] cap_next_y =
+                {1'b0, cy} + 7'd1;
+
+            wire [6:0] col_last_y =
+                prefetch_last_y_base + {4'd0, CC};
+
+            wire cap_same_row_successor =
+                (cwx > ox0_q[5:2]);
+
+            wire cap_next_row_successor =
+                (cwx == ox0_q[5:2]) &&
+                (cap_next_y < n_q) &&
+                ({1'b0, cy} < col_last_y) &&
+                (ox0_q < n_q);
+
+            wire cap_successor_valid =
+                cap_same_row_successor || cap_next_row_successor;
+
+            wire [5:0] cap_successor_y =
+                cap_same_row_successor ?
+                cy : cap_next_y[5:0];
+
+            wire [3:0] cap_successor_wx =
+                cap_same_row_successor ?
+                (cwx - 4'd1) : prefetch_first_col[5:2];
+
+            // Launch the successor request on the same edge that the
+            // incoming word is promoted into the private current buffer.
+            wire issue_successor =
+                promote &&
+                cap_successor_valid &&
+                !rqv &&
+                !infl;
+
+            // Initial request / defensive fallback if neither buffer
+            // contains the next required real pixel.
+            wire issue_first =
+                run &&
+                (lt < kl_q) &&
+                real_px &&
+                !cur_hit &&
+                !cap_hit &&
+                !rqv &&
+                !infl &&
+                !capv;
+
+            wire need_req =
+                issue_successor || issue_first;
+
+            wire [5:0] req_y =
+                issue_successor ? cap_successor_y : y[5:0];
+
+            wire [3:0] req_wx =
+                issue_successor ? cap_successor_wx : wx;
+
+            wire granted =
+                rqv && rq_ready[CC];
+
+            assign col_ready[CC] =
+                !in_rng || match;
+
+            assign col_match[CC] =
+                match;
+
+            assign rq_valid[CC] =
+                rqv;
+
+            assign rq_y[6*CC +: 6] =
+                cy;
+
+            assign rq_wx[4*CC +: 4] =
+                cwx;
+
+            assign arr_p_in[8*CC +: 8] =
+                pin;
+
+            assign arr_p_valid[CC] =
+                run && match;
 
             always @(`ACCEL_RST_SENS) begin
                 if (!rst_n) begin
-                    lt   <= 9'd0;
-                    kr   <= 5'd0;
-                    tau  <= 5'd0;
-                    pv   <= 1'b0;
-                    rqv  <= 1'b0;
-                    infl <= 1'b0;
-                    capv <= 1'b0;
+                    lt       <= 9'd0;
+                    kr       <= 5'd0;
+                    tau      <= 5'd0;
+                    pv       <= 1'b0;
+
+                    rqv      <= 1'b0;
+                    infl     <= 1'b0;
+                    capv     <= 1'b0;
+
+                    cur_word <= 32'd0;
+                    curv     <= 1'b0;
+                    cur_y    <= 6'd0;
+                    cur_wx   <= 4'd0;
                 end else if (tile_start) begin
-                    lt   <= 9'd0;
-                    kr   <= 5'd0;
-                    tau  <= 5'd0;
-                    pv   <= 1'b0;
-                    rqv  <= 1'b0;
-                    infl <= 1'b0;
-                    capv <= 1'b0;
+                    lt       <= 9'd0;
+                    kr       <= 5'd0;
+                    tau      <= 5'd0;
+                    pv       <= 1'b0;
+
+                    rqv      <= 1'b0;
+                    infl     <= 1'b0;
+                    capv     <= 1'b0;
+
+                    cur_word <= 32'd0;
+                    curv     <= 1'b0;
+                    cur_y    <= 6'd0;
+                    cur_wx   <= 4'd0;
                 end else begin
+
+                    // Request is held until img_mem grants this channel.
                     if (need_req) begin
-                        rqv  <= 1'b1;
-                        capv <= 1'b0;
+                        rqv <= 1'b1;
                     end else if (granted) begin
                         rqv  <= 1'b0;
                         infl <= 1'b1;
                     end
+
+                    // Fixed-latency response from img_mem.
+                    // cap_r is updated by img_mem at this response edge.
                     if (infl) begin
                         infl <= 1'b0;
                         capv <= 1'b1;
                     end
+
+                    // Copy cap_r into the current buffer before cap_r
+                    // is reused for the following prefetch.
+                    if (promote) begin
+                        cur_word <= capw;
+                        cur_y    <= cy;
+                        cur_wx   <= cwx;
+                        curv     <= 1'b1;
+                        capv     <= 1'b0;
+                    end
+
+                    // Pixel stream position advances ONLY on can_load.
                     if (can_load) begin
                         pv <= 1'b1;
                         lt <= lt + 9'd1;
+
                         if (tau == l_q - 5'd1) begin
                             tau <= 5'd0;
                             kr  <= kr + 5'd1;
@@ -308,14 +529,21 @@ module tile_feeder (
                 end
             end
 
+            // Keep request tags stable while rqv is waiting for a grant.
+            // The old tag is copied into cur_y/cur_wx on the promotion edge;
+            // this block may simultaneously install the successor request tag.
             always @(posedge clk) begin
-                if (need_req) begin
-                    cy  <= y[5:0];
-                    cwx <= wx;
+                if (rst_n && !tile_start && need_req) begin
+                    cy  <= req_y;
+                    cwx <= req_wx;
                 end
-                if (can_load) pin <= real_px ? lbyte : 8'd0;
+
+                if (rst_n && !tile_start && can_load) begin
+                    pin <= real_px ? lbyte : 8'd0;
+                end
             end
         end
     endgenerate
+
 
 endmodule
