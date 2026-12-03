@@ -60,6 +60,9 @@ run tb_sys_array TB_SYS_ARRAY tb/tb_sys_array.v rtl/pe.v rtl/sys_array.v
 run tb_mem       TB_MEM       tb/tb_mem.v rtl/in_unpack.v rtl/kern_mem.v rtl/img_mem.v $MODELS
 run tb_protocol  TB_PROTOCOL  -s tb_protocol tb/tb_protocol.v $RTL $MODELS
 
+# ---- control / output-overlap unit and system tests (tb/ctrl) ----
+SRAM=${SRAM:-pdk} PDK="$PDK" sh tb/ctrl/run.sh || fail "tb/ctrl/run.sh"
+
 # ---- course testbench: public tests, own tests, generated corner tests ----
 REG=$OUT/regress
 rm -rf "$REG"                       # never check a stale .out

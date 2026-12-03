@@ -96,14 +96,17 @@ module tb_ctrl_sys;
         end
     endtask
 
+    reg post_rst = 1'b1;   // first cycle after reset release: ready is registered, may still be 0
+
     always @(posedge clk) begin
         cyc = cyc + 1;
         if (!rst_n) begin
-            busy <= 1'b0; held <= 1'b0; done_prev <= 1'b0; expect_ready <= 1'b0;
+            busy <= 1'b0; held <= 1'b0; done_prev <= 1'b0; expect_ready <= 1'b0; post_rst <= 1'b1;
         end else begin
+            post_rst <= 1'b0;
             if (^{ready, done, in_ready, out_valid} === 1'bx) fail("X on control output");
             if (busy && ready)         fail("ready high while busy");
-            if (!busy && !ready)       fail("ready low while idle");
+            if (!busy && !ready && !post_rst) fail("ready low while idle");
             if (expect_ready && !ready) fail("ready did not return after done");
             expect_ready <= 1'b0;
 

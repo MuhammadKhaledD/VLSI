@@ -83,7 +83,16 @@ module ctrl_job (
 
     wire pack_fin = pack_done | pack_done_q;
 
-    assign ready      = (st == S_IDLE) & rst_n;
+    // ready is a flip-flop: it is 1 exactly when the next state is IDLE, so the
+    // input rst_n has no combinational path to the output.  It resets to 0 and
+    // rises one cycle after reset release; it falls on the edge that accepts a job.
+    reg ready_r;
+    wire next_idle = ((st == S_IDLE) & ~accept) | ((st == S_WPACK) & pack_fin);
+    always @(`ACCEL_RST_SENS) begin
+        if (!rst_n) ready_r <= 1'b0;
+        else        ready_r <= next_idle;
+    end
+    assign ready      = ready_r;
     assign done       = (st == S_WPACK) & pack_fin;
     assign tile_start = (st == S_TSTART);
     assign band_start = (st == S_BSTART);

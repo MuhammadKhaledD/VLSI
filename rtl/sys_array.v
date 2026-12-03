@@ -102,8 +102,9 @@ module sys_array (
 
     // enable of the row clock gates: exactly the cycles in which the PEs advance
     // (compute step or an accepted drain beat); the PEs have no enable of their own.
-    // The reset term keeps the clock running while rst_n is low.
-    wire cg_en = pe_en | ~rst_n;
+    // No reset term: the only PE registers that need reset (valid/clear bits) reset
+    // asynchronously and need no clock edge.
+    wire cg_en = pe_en;
 
     // ---- interconnect (flattened) ------------------------------------------------------
     // horizontal: node (r,c) = input of PE(r,c); node (r,COLS) is the unused east end

@@ -107,20 +107,22 @@ module tb_protocol;
     reg [31:0] held_data;
     integer got_in, got_out, done_count, acc_count;
     reg     done_prev;
+    reg     post_rst = 1'b1;     // first cycle after reset release: ready is registered, may still be 0
 
     always @(posedge clk) begin
         cyc = cyc + 1;
         if (!rst_n) begin
             if (ready !== 1'b0 || done !== 1'b0 || in_ready !== 1'b0 || out_valid !== 1'b0)
                 fail("control output not 0 during reset");
-            busy = 1'b0; held = 1'b0; expect_ready = 1'b0; done_prev = 1'b0;
+            busy = 1'b0; held = 1'b0; expect_ready = 1'b0; done_prev = 1'b0; post_rst = 1'b1;
         end else begin
             if (^{ready, done, in_ready, out_valid} === 1'bx) fail("X on a control output");
             if (out_valid === 1'b1 && ^out_data === 1'bx)     fail("X on out_data");
             if (busy && ready !== 1'b0)                       fail("ready high while a job runs");
-            if (!busy && ready !== 1'b1)                      fail("ready low while idle");
+            if (!busy && !post_rst && ready !== 1'b1)        fail("ready low while idle");
             if (expect_ready && ready !== 1'b1)               fail("ready not back after done");
             expect_ready = 1'b0;
+            post_rst = 1'b0;
             if (in_ready === 1'b1 && (!busy || got_in >= n_in))
                 fail("in_ready high with no input word expected");
             if (held && (out_valid !== 1'b1 || out_data !== held_data))
