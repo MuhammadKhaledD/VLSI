@@ -1,21 +1,30 @@
 // ============================================================================
-// ctrl_job.v  --  central job FSM, S1 baseline (Verilog-2005)
+// ctrl_job.v  --  central job FSM, S5 + S6 (Verilog-2005)
 //
-// One job: wait until kernel and image are stored, then for every band
-// (8 output rows) and every tile of the band run the array, collect the tile in
-// out_buf, and after the last tile of the band stream the band out.  When the
-// last band was streamed, wait for out_pack to finish and pulse done.
+// S5 (compute during image load): each band ty starts as soon as the kernel
+//   is loaded and img_mem reports enough complete rows for all 8 columns of
+//   the band: rows_avail >= min(N, oy0 + K + 7).  If in_valid gaps cause
+//   compute to catch up with loading, the FSM waits in WLOAD before the next
+//   band until its rows arrive.
+//
+// S6 (overlap band output): out_buf holds two band halves in ping-pong.  When
+//   a band's last tile finishes (wr_done), if the previous band is still
+//   streaming out (out_busy) we wait in BWAIT; otherwise we pulse band_start in
+//   BSTART and immediately advance to the next band's tiles while the current
+//   band streams out.  After the last band's BSTART, WPACK waits for
+//   pack_done (latched via pack_done_q as a zero-slack guard) and pulses done.
 //
 //   IDLE   : ready = 1.  accept (start & ready) -> WLOAD
-//   WLOAD  : wait kern_mem and img_mem loaded            -> TSTART (tile 0,0)
-//   TSTART : 1-cycle tile_start pulse (feeder, out_buf)  -> TWAIT
+//   WLOAD  : wait band_ready (kern_loaded & rows_avail >= req) -> TSTART
+//   TSTART : 1-cycle tile_start pulse (feeder, out_buf)        -> TWAIT
 //   TWAIT  : wait wr_done (16 drain beats are in out_buf)
-//              more tiles in the band -> TSTART (tx+1), else -> BSTART
-//   BSTART : 1-cycle band_start pulse (out_buf reader)   -> BWAIT
-//   BWAIT  : wait band_done; last band -> WPACK else next band -> TSTART
-//   WPACK  : wait pack_done (last output word accepted): done pulse -> IDLE
+//              more tiles in band -> TSTART (tx+1)
+//              else if out_busy & !band_done -> BWAIT, else    -> BSTART
+//   BWAIT  : wait band_done (previous band finished streaming) -> BSTART
+//   BSTART : 1-cycle band_start pulse (out_buf reader)
+//              last band -> WPACK, else (next_band_ready ? TSTART : WLOAD)
+//   WPACK  : wait pack_done (last output word accepted): done  -> IDLE
 // ready is 1 only in IDLE (base design: no overlap) and 0 during reset.
-// done is the pack_done pulse, so it is one cycle, after the last output word.
 // ============================================================================
 `ifndef ACCEL_DEFS_VH
 `include "accel_defs.vh"
@@ -25,8 +34,11 @@ module ctrl_job (
     input  wire                 clk,
     input  wire                 rst_n,
     input  wire                 accept,        // start & ready
+    input  wire [`N_W-1:0]      job_n,         // N of the accepted job
+    input  wire [`K_W-1:0]      job_k,         // K of the accepted job
     input  wire [`O_W-1:0]      job_o,         // O of the accepted job (stable after accept)
-    input  wire                 mem_loaded,    // kern_mem.loaded & img_mem.loaded
+    input  wire                 kern_loaded,   // kern_mem.loaded
+    input  wire [`N_W-1:0]      rows_avail,    // img_mem.rows_avail
     input  wire                 wr_done,       // out_buf: one tile written
     input  wire                 band_done,     // out_buf: one band streamed
     input  wire                 pack_done,     // out_pack: last word accepted
@@ -50,63 +62,96 @@ module ctrl_job (
     reg [2:0] st;
     reg [3:0] ty, tx;                           // band and tile index (0..7)
     reg [3:0] rows_q;                           // rows of the current band
+    reg       out_busy;                         // out_buf is streaming a band
+    reg       pack_done_q;                      // latched pack_done guard
 
-    wire [3:0] nt   = job_o[5:3] + {3'b000, (job_o[2:0] != 3'b000)};   // ceil(O/8), 1..8
-    wire [7:0] o_rem = {2'b00, job_o} - {1'b0, ty, 3'b000};            // rows left from this band
+    wire [3:0] nt     = job_o[5:3] + {3'b000, (job_o[2:0] != 3'b000)}; // ceil(O/8), 1..8
+    wire [7:0] o_rem  = {2'b00, job_o} - {1'b0, ty, 3'b000};          // rows left from this band
     wire [3:0] rows_w = (o_rem >= 8'd8) ? 4'd8 : o_rem[3:0];
 
+    // S5 per-band image row readiness: column 7 reads up to oy0 + K + 6, so
+    // rows_avail >= min(N, oy0 + K + 7) guarantees all rows for the band exist.
+    wire [5:0] cur_oy0        = {ty[2:0], 3'b000};
+    wire [6:0] band_need_raw  = {1'b0, cur_oy0} + {2'b00, job_k} + 7'd7;
+    wire [6:0] band_req_rows  = (band_need_raw < job_n) ? band_need_raw : job_n;
+    wire       band_ready     = kern_loaded & (rows_avail >= band_req_rows);
+
+    wire [5:0] next_oy0       = {ty[2:0] + 3'd1, 3'b000};
+    wire [6:0] next_need_raw  = {1'b0, next_oy0} + {2'b00, job_k} + 7'd7;
+    wire [6:0] next_req_rows  = (next_need_raw < job_n) ? next_need_raw : job_n;
+    wire       next_band_ready = kern_loaded & (rows_avail >= next_req_rows);
+
+    wire pack_fin = pack_done | pack_done_q;
+
     assign ready      = (st == S_IDLE) & rst_n;
-    assign done       = (st == S_WPACK) & pack_done;
+    assign done       = (st == S_WPACK) & pack_fin;
     assign tile_start = (st == S_TSTART);
     assign band_start = (st == S_BSTART);
-    assign tile_oy0   = {ty[2:0], 3'b000};
+    assign tile_oy0   = cur_oy0;
     assign tile_ox0   = {tx[2:0], 3'b000};
     assign band_rows  = rows_q;
 
     always @(`ACCEL_RST_SENS) begin
         if (!rst_n) begin
-            st <= S_IDLE;
-            ty <= 4'd0;
-            tx <= 4'd0;
+            st          <= S_IDLE;
+            ty          <= 4'd0;
+            tx          <= 4'd0;
+            out_busy    <= 1'b0;
+            pack_done_q <= 1'b0;
         end else begin
+            // track out_buf reader occupancy and latch unexpected early pack_done
+            if (st == S_BSTART)
+                out_busy <= 1'b1;
+            else if (band_done)
+                out_busy <= 1'b0;
+
+            if (pack_done && (st != S_WPACK))
+                pack_done_q <= 1'b1;
+
             case (st)
                 S_IDLE: begin
                     if (accept) begin
-                        st <= S_WLOAD;
-                        ty <= 4'd0;
-                        tx <= 4'd0;
+                        st          <= S_WLOAD;
+                        ty          <= 4'd0;
+                        tx          <= 4'd0;
+                        out_busy    <= 1'b0;
+                        pack_done_q <= 1'b0;
                     end
                 end
                 S_WLOAD: begin
-                    if (mem_loaded) st <= S_TSTART;
+                    if (band_ready) st <= S_TSTART;
                 end
                 S_TSTART: begin
                     st <= S_TWAIT;
                 end
                 S_TWAIT: begin
                     if (wr_done) begin
-                        if (tx == nt - 4'd1) st <= S_BSTART;
-                        else begin
+                        if (tx == nt - 4'd1) begin
+                            if (out_busy && !band_done) st <= S_BWAIT;
+                            else                        st <= S_BSTART;
+                        end else begin
                             tx <= tx + 4'd1;
                             st <= S_TSTART;
                         end
                     end
                 end
-                S_BSTART: begin
-                    st <= S_BWAIT;
-                end
                 S_BWAIT: begin
-                    if (band_done) begin
-                        if (ty == nt - 4'd1) st <= S_WPACK;
-                        else begin
-                            ty <= ty + 4'd1;
-                            tx <= 4'd0;
-                            st <= S_TSTART;
-                        end
+                    if (band_done || !out_busy) st <= S_BSTART;
+                end
+                S_BSTART: begin
+                    if (ty == nt - 4'd1) begin
+                        st <= S_WPACK;
+                    end else begin
+                        ty <= ty + 4'd1;
+                        tx <= 4'd0;
+                        st <= next_band_ready ? S_TSTART : S_WLOAD;
                     end
                 end
                 S_WPACK: begin
-                    if (pack_done) st <= S_IDLE;
+                    if (pack_fin) begin
+                        st          <= S_IDLE;
+                        pack_done_q <= 1'b0;
+                    end
                 end
                 default: st <= S_IDLE;
             endcase

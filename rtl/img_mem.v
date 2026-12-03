@@ -40,8 +40,10 @@
 //   Do not read a word in the cycle in which it is written (S1: read only after
 //   `loaded`).
 //
-// S1 -> S2 hooks: rows_avail = N once the image is loaded, 0 before (S2: number of
-//   complete rows in the ring); row_release is ignored in S1.
+// S5 progressive availability: rows_avail tracks how many complete rows
+//   (0..N) are already written in the macros; tile_feeder only starts a band
+//   once all rows it can read are below rows_avail, so reads and writes never
+//   touch the same row.  row_release is reserved for future ring buffering.
 // ============================================================================
 `ifndef ACCEL_DEFS_VH
 `include "accel_defs.vh"
@@ -80,6 +82,7 @@ module img_mem (
     reg [`N_W-1:0] n_q;
     reg [5:0]      wy;           // row of the next pixel to arrive
     reg [5:0]      wx;           // column of the next pixel to arrive
+    reg [`N_W-1:0] rows_avail_r;
     reg            loaded_r;
     reg            ld_pulse;
     reg            c_pend;       // write C waiting for the next cycle (bank conflict)
@@ -175,18 +178,20 @@ module img_mem (
 
     always @(`ACCEL_RST_SENS) begin
         if (!rst_n) begin
-            wy       <= 6'd0;
-            wx       <= 6'd0;
-            loaded_r <= 1'b0;
+            wy           <= 6'd0;
+            wx           <= 6'd0;
+            rows_avail_r <= {`N_W{1'b0}};
+            loaded_r     <= 1'b0;
             ld_pulse <= 1'b0;
             c_pend   <= 1'b0;
             c_last   <= 1'b0;
         end else begin
             ld_pulse <= 1'b0;
             if (job_start) begin
-                wy       <= 6'd0;
-                wx       <= 6'd0;
-                loaded_r <= 1'b0;
+                wy           <= 6'd0;
+                wx           <= 6'd0;
+                rows_avail_r <= {`N_W{1'b0}};
+                loaded_r     <= 1'b0;
                 c_pend   <= 1'b0;
             end else begin
                 if (c_pend) begin
@@ -198,8 +203,9 @@ module img_mem (
                 end
                 if (acc) begin
                     if (xn >= n_q) begin
-                        wy <= wy + 6'd1;
-                        wx <= xn[5:0] - n_q[5:0];
+                        wy           <= wy + 6'd1;
+                        wx           <= xn[5:0] - n_q[5:0];
+                        rows_avail_r <= rows_avail_r + {{(`N_W-1){1'b0}}, 1'b1};
                     end else begin
                         wx <= xn[5:0];
                     end
@@ -228,7 +234,7 @@ module img_mem (
 
     assign loaded     = loaded_r;
     assign load_done  = ld_pulse;
-    assign rows_avail = loaded_r ? n_q : {`N_W{1'b0}};
+    assign rows_avail = rows_avail_r;
 
     // ========================================================================
     // read path: per-bank arbitration of the 8 channels

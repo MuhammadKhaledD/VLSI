@@ -12,7 +12,7 @@
 //       of a stalled drain, with drain_busy forced, and during the image write;
 //       each followed by a clean job
 //   T5  every image request of every channel is checked: row < N, row <
-//       oy0 + c + K, word inside the row, and only after the image is loaded.
+//       oy0 + c + K, word inside the row, and row < img_rows_avail (S5).
 //       (img_mem prints ERROR if two writes ever hit one bank port in a cycle.)
 // ============================================================================
 `timescale 1ns/1ps
@@ -332,8 +332,8 @@ module tb_edge;
             for (ci = 0; ci < 8; ci = ci + 1) begin
                 if (dut.img_rq_valid[ci] === 1'b1) begin
                     cnt_ro_bound = cnt_ro_bound + 1;
-                    if (dut.img_loaded !== 1'b1)
-                        fail("image read before the image is loaded");
+                    if (dut.img_rq_y[6*ci +: 6] >= dut.img_rows_avail)
+                        fail("image read row >= rows_avail (not yet written)");
                     if (dut.img_rq_y[6*ci +: 6] >= dut.u_tile_feeder.n_q)
                         fail("read row >= N");
                     if (dut.img_rq_y[6*ci +: 6] >=
