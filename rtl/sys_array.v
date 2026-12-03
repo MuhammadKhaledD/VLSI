@@ -29,9 +29,9 @@
 // While draining, the global `en` is ignored (the array shifts only on accept).
 //
 // Clock gating: each PE row has its own integrated clock gate.  The row clock
-// runs while `en`, a drain, or reset is active.  The PE enables are unchanged,
-// so the gate only removes edges on which no PE register could change.  The
-// drain sequencer below stays on the free-running clk.
+// has an edge exactly when the PEs advance: a compute step (`en`), an accepted
+// drain beat, or reset.  The PEs have no enable input of their own, so `en` only
+// drives the 8 gate cells.  The drain sequencer below stays on the free-running clk.
 // ============================================================================
 `ifndef ACCEL_DEFS_VH
 `include "accel_defs.vh"
@@ -100,8 +100,10 @@ module sys_array (
         end
     end
 
-    // enable of the row clock gates: a superset of the cycles in which pe_en is 1
-    wire cg_en = en | pe_drain | ~rst_n;
+    // enable of the row clock gates: exactly the cycles in which the PEs advance
+    // (compute step or an accepted drain beat); the PEs have no enable of their own.
+    // The reset term keeps the clock running while rst_n is low.
+    wire cg_en = pe_en | ~rst_n;
 
     // ---- interconnect (flattened) ------------------------------------------------------
     // horizontal: node (r,c) = input of PE(r,c); node (r,COLS) is the unused east end
@@ -143,7 +145,6 @@ module sys_array (
                 pe u_pe (
                     .clk         (row_clk),
                     .rst_n       (rst_n),
-                    .en          (pe_en),
                     .drain_en    (pe_drain),
                     .w_in        (wh_d[(r*(COLS+1)+c)*`WGT_W +: `WGT_W]),
                     .w_valid     (wh_v[r*(COLS+1)+c]),

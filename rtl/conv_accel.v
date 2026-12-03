@@ -88,6 +88,8 @@ module conv_accel (
     wire [7:0]   img_rq_valid;
     wire [47:0]  img_rq_y;
     wire [31:0]  img_rq_wx;
+    wire [7:0]   img_rq_urgent;
+    wire [7:0]   img_rsp_take;
     wire [7:0]   img_rq_ready;
     wire [7:0]   img_rsp_valid;
     wire [255:0] img_rsp_data;
@@ -184,6 +186,8 @@ module conv_accel (
         .rq_valid    (img_rq_valid),
         .rq_y        (img_rq_y),
         .rq_wx       (img_rq_wx),
+        .rq_urgent   (img_rq_urgent),
+        .rsp_take    (img_rsp_take),
         .rq_ready    (img_rq_ready),
         .rsp_valid   (img_rsp_valid),
         .rsp_data    (img_rsp_data),
@@ -207,8 +211,11 @@ module conv_accel (
         .rq_valid    (img_rq_valid),
         .rq_y        (img_rq_y),
         .rq_wx       (img_rq_wx),
+        .rq_urgent   (img_rq_urgent),
+        .rsp_take    (img_rsp_take),
         .rq_ready    (img_rq_ready),
         .rsp_data    (img_rsp_data),
+        .drain_busy  (drain_busy),
         .arr_en      (arr_en),
         .arr_w_in    (arr_w_in),
         .arr_w_valid (arr_w_valid),

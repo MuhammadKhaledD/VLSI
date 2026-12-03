@@ -84,7 +84,8 @@ module tb_mem;
         .clk(clk), .rst_n(rst_n), .job_start(job_start), .cfg_n(cfg_n),
         .wr_data(iw_data), .wr_be(iw_be), .wr_last(iw_last),
         .wr_valid(iw_valid), .wr_ready(iw_ready),
-        .rq_valid(rq_valid), .rq_y(rq_y), .rq_wx(rq_wx), .rq_ready(rq_ready),
+        .rq_valid(rq_valid), .rq_y(rq_y), .rq_wx(rq_wx),
+        .rq_urgent(8'h00), .rsp_take(8'hFF), .rq_ready(rq_ready),
         .rsp_valid(rsp_valid), .rsp_data(rsp_data),
         .rows_avail(rows_avail), .row_release(row_release),
         .loaded(i_loaded), .load_done(load_done)
@@ -311,8 +312,8 @@ module tb_mem;
             // 3) grants at this edge, arbitration checks
             e1v = 8'd0; g0c = 0; g1c = 0; pend0 = 1'b0; pend1 = 1'b0;
             for (mi = 0; mi < 8; mi = mi + 1) begin
-                if (rq_valid[mi] && !rq_y[6*mi]) pend0 = 1'b1;
-                if (rq_valid[mi] &&  rq_y[6*mi]) pend1 = 1'b1;
+                if (rq_valid[mi] && !(rq_y[6*mi] ^ rq_wx[4*mi])) pend0 = 1'b1;
+                if (rq_valid[mi] &&  (rq_y[6*mi] ^ rq_wx[4*mi])) pend1 = 1'b1;
                 if (rq_ready[mi] && !rq_valid[mi]) begin
                     errors = errors + 1;
                     $display("ERROR t=%0t: ch%0d rq_ready without rq_valid", $time, mi);
@@ -322,7 +323,7 @@ module tb_mem;
                     e1y[mi] = rq_y[6*mi +: 6];
                     e1x[mi] = rq_wx[4*mi +: 4];
                     gr_flag[mi] = 1'b1;
-                    if (rq_y[6*mi]) g1c = g1c + 1; else g0c = g0c + 1;
+                    if (rq_y[6*mi] ^ rq_wx[4*mi]) g1c = g1c + 1; else g0c = g0c + 1;
                 end
             end
             if (g0c > 1 || g1c > 1) begin

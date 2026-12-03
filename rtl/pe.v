@@ -9,12 +9,13 @@
 // No broadcast, no delay FIFOs: the only state is the two pass-through
 // registers, the valid/clear bits and the 24-bit accumulator.
 //
-// Compute  (en && !drain_en): if w_valid && p_valid
+// Compute  (!drain_en): if w_valid && p_valid
 //             acc_r <= w_clr ? w_in*p_in : acc_r + w_in*p_in
 //          the first tap of a tile carries w_clr and so replaces the old sum
 //          (no separate clear cycle).
-// Drain    (en &&  drain_en): acc_r <= acc_n   (one row down per enabled cycle)
-// en = 0 freezes every register of the PE.
+// Drain    ( drain_en): acc_r <= acc_n   (one row down per clock edge)
+// There is no enable input: sys_array gates the row clock with the advance
+// enable, so a stalled PE gets no clock edge and every register holds.
 //
 // Reset (ACCEL_RST_SENS) clears only the valid/clr bits.  The data registers
 // (w_out, p_out, acc_r) carry no reset: acc_r is unknown until the first tap of
@@ -25,9 +26,8 @@
 `endif
 
 module pe (
-    input  wire                 clk,
+    input  wire                 clk,           // gated row clock: edges only when the PE advances
     input  wire                 rst_n,
-    input  wire                 en,            // global advance
     input  wire                 drain_en,      // 1: shift accumulators south
     // from West
     input  wire [`WGT_W-1:0]    w_in,
@@ -78,7 +78,7 @@ module pe (
             w_valid_out <= 1'b0;
             w_clr_out   <= 1'b0;
             p_valid_out <= 1'b0;
-        end else if (en) begin
+        end else begin
             w_valid_out <= w_valid;
             w_clr_out   <= w_clr;
             p_valid_out <= p_valid;
@@ -87,14 +87,12 @@ module pe (
 
     // datapath: pass-through registers and accumulator, no reset
     always @(posedge clk) begin
-        if (en) begin
-            w_out <= w_in;
-            p_out <= p_in;
-            if (drain_en)
-                acc_r <= acc_n;
-            else if (mac)
-                acc_r <= acc_base + {8'd0, prod};
-        end
+        w_out <= w_in;
+        p_out <= p_in;
+        if (drain_en)
+            acc_r <= acc_n;
+        else if (mac)
+            acc_r <= acc_base + {8'd0, prod};
     end
 
 endmodule
