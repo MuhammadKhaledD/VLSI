@@ -1,14 +1,15 @@
 // ============================================================================
 // out_buf.v  --  output band buffer and row-major re-ordering (Verilog-2005)
 //
-// One sky130_sram_1kbyte_1rw1r_32x256_8 macro holds the outputs of one BAND
-// (8 output rows) while its tiles are computed, then streams them out in
-// row-major order to out_pack.
+// One sky130_sram_1kbyte_1rw1r_32x256_8 macro holds two 128-word band halves
+// (ping-pong via wr_bank / rd_bank): while one half streams a finished band
+// out to out_pack on port 1, the next band writes its tile outputs into the
+// other half on port 0.
 //
 // Storage layout (column-major, so that one drain beat is one word write):
-//     word  = 2*ox + (ro >> 2),    byte = ro & 3
-//   ox = output column inside the image (0..63), ro = output row inside the
-//   band (0..7).  A band needs at most 2*63+2 = 128 of the 256 words.
+//     word  = {bank, 2*ox + (ro >> 2)},    byte = ro & 3
+//   ox = output column inside the image (0..62), ro = output row inside the
+//   band (0..7).  A band needs at most 2*62+2 = 126 of the 128 words per half.
 //
 // Write side (from rescale): every tile produces 16 beats of 4 pixels.
 //   beat b : i = b/2, h = b%2, lane l  ->  output (oy0 + 4h + l, ox0 + 7 - i)
@@ -54,6 +55,8 @@ module out_buf (
     reg [4:0] bc;                 // beats written in the current tile (0..16)
     reg [5:0] ox0_q;
     reg       wr_done_r;
+    reg       wr_bank;
+    reg       rd_bank;
 
     wire [2:0] bi = bc[3:1];
     wire       bh = bc[0];
@@ -105,12 +108,12 @@ module out_buf (
         .csb0   (~wr_valid),
         .web0   (1'b0),
         .wmask0 (4'hF),
-        .addr0  ({1'b0, ox, bh}),
+        .addr0  ({wr_bank, ox, bh}),
         .din0   (wr_data),
         .dout0  (),
         .clk1   (clk),
         .csb1   (~issue),
-        .addr1  ({1'b0, rcol, ro[2]}),
+        .addr1  ({rd_bank, rcol, ro[2]}),
         .dout1  (dout1)
     );
 
@@ -124,10 +127,14 @@ module out_buf (
             rem_pop     <= 9'd0;
             ro          <= 3'd0;
             rcol        <= 6'd0;
+            wr_bank     <= 1'b0;
+            rd_bank     <= 1'b0;
         end else begin
             band_done_r <= 1'b0;
             if (band_start) begin
                 rd_act    <= 1'b1;
+                rd_bank   <= wr_bank;
+                wr_bank   <= ~wr_bank;
                 ro        <= 3'd0;
                 rcol      <= 6'd0;
                 occ       <= 2'd0;
@@ -192,5 +199,16 @@ module out_buf (
     assign pix_cnt   = 3'd1;
     assign pix_valid = (occ != 2'd0);
     assign band_done = band_done_r;
+
+`ifndef SYNTHESIS
+    always @(posedge clk) begin
+        if (rst_n) begin
+            if (wr_valid && rd_act && (wr_bank == rd_bank))
+                $display("ERROR t=%0t: out_buf: write collides with active read bank %0d", $time, wr_bank);
+            if (band_start && rd_act)
+                $display("ERROR t=%0t: out_buf: band_start while previous band still streaming", $time);
+        end
+    end
+`endif
 
 endmodule

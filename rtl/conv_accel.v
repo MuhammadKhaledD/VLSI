@@ -123,14 +123,11 @@ module conv_accel (
     wire        opack_pix_ready;
     wire        opack_done;
 
-    wire        mem_loaded;
     wire        tile_start;
     wire [5:0]  tile_oy0;
     wire [5:0]  tile_ox0;
     wire        band_start;
     wire [3:0]  band_rows;
-
-    assign mem_loaded = kern_loaded & img_loaded;
 
     // -------------------------------------------------------------------------
     // Sub-module instantiations
@@ -290,21 +287,24 @@ module conv_accel (
     );
 
     ctrl_job u_ctrl_job (
-        .clk        (clk),
-        .rst_n      (rst_n),
-        .accept     (accept),
-        .job_o      (cfg_o_r),
-        .mem_loaded (mem_loaded),
-        .wr_done    (obuf_wr_done),
-        .band_done  (obuf_band_done),
-        .pack_done  (opack_done),
-        .ready      (ctrl_ready),
-        .done       (done),
-        .tile_start (tile_start),
-        .tile_oy0   (tile_oy0),
-        .tile_ox0   (tile_ox0),
-        .band_start (band_start),
-        .band_rows  (band_rows)
+        .clk         (clk),
+        .rst_n       (rst_n),
+        .accept      (accept),
+        .job_n       (cfg_n_r),
+        .job_k       (cfg_k_r),
+        .job_o       (cfg_o_r),
+        .kern_loaded (kern_loaded),
+        .rows_avail  (img_rows_avail),
+        .wr_done     (obuf_wr_done),
+        .band_done   (obuf_band_done),
+        .pack_done   (opack_done),
+        .ready       (ctrl_ready),
+        .done        (done),
+        .tile_start  (tile_start),
+        .tile_oy0    (tile_oy0),
+        .tile_ox0    (tile_ox0),
+        .band_start  (band_start),
+        .band_rows   (band_rows)
     );
 
 endmodule

@@ -154,7 +154,7 @@ module tb_mem;
     // ------------------------------------------------------------------------
     // monitor: stream, write counts, load status
     // ------------------------------------------------------------------------
-    integer kw_cnt, iw_cnt, ld_cnt;
+    integer kw_cnt, iw_cnt, ld_cnt, px_acc, exp_rows;
     integer img_extra, ni;             // random reads per job, size sweep index
     reg     chk_en;
 
@@ -163,7 +163,9 @@ module tb_mem;
         if (rst_n) begin
             if (in_valid && in_ready) xfer_flag = 1'b1;
             if (chk_en) begin
-                if (^{in_ready, k_loaded, i_loaded, load_done, rd_valid, rsp_valid} === 1'bx) begin
+                px_acc   = (iw_cnt * 4 > ipx) ? ipx : (iw_cnt * 4);
+                exp_rows = px_acc / jn;
+                if (^{in_ready, k_loaded, i_loaded, load_done, rd_valid, rsp_valid, rows_avail} === 1'bx) begin
                     errors = errors + 1;
                     $display("ERROR t=%0t: X on a memory status output", $time);
                 end
@@ -172,17 +174,13 @@ module tb_mem;
                     errors = errors + 1;
                     $display("ERROR t=%0t: kern_mem loaded before all kernel words", $time);
                 end
-                if (rows_avail !== 7'd0 && iw_cnt < iwords) begin
+                if (rows_avail !== exp_rows[6:0]) begin
                     errors = errors + 1;
-                    $display("ERROR t=%0t: rows_avail %0d before the image was written", $time, rows_avail);
+                    $display("ERROR t=%0t: rows_avail %0d, expected %0d", $time, rows_avail, exp_rows);
                 end
-                if (rows_avail !== 7'd0 && rows_avail !== jn[6:0]) begin
+                if (i_loaded && rows_avail !== jn[6:0]) begin
                     errors = errors + 1;
-                    $display("ERROR t=%0t: rows_avail %0d, expected 0 or %0d", $time, rows_avail, jn);
-                end
-                if ((rows_avail !== 7'd0) !== (i_loaded === 1'b1)) begin
-                    errors = errors + 1;
-                    $display("ERROR t=%0t: rows_avail and loaded disagree", $time);
+                    $display("ERROR t=%0t: i_loaded high while rows_avail %0d != %0d", $time, rows_avail, jn);
                 end
             end
             if (kw_valid && kw_ready) kw_cnt = kw_cnt + 1;
