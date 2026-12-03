@@ -311,8 +311,12 @@ module img_mem (
     );
 
     // grant registers: which channel owns each bank's read data one cycle later
+    // fsm_encoding none: these 3-bit registers are only compared with channel numbers;
+    // without the attribute Yosys' FSM extraction takes them for state registers and
+    // crashes (consteval.h assertion) in the LibreLane 3.0.14 synthesis step.
     reg       gq_v0, gq_v1;
-    reg [2:0] gq_c0, gq_c1;
+    (* fsm_encoding = "none" *) reg [2:0] gq_c0;
+    (* fsm_encoding = "none" *) reg [2:0] gq_c1;
 
     always @(`ACCEL_RST_SENS) begin
         if (!rst_n) begin

@@ -38,12 +38,15 @@ module pe (
     input  wire                 p_valid,
     input  wire [`ACC_W-1:0]    acc_n,         // north neighbour's acc_r
     // to East
-    output reg  [`WGT_W-1:0]    w_out,
-    output reg                  w_valid_out,
-    output reg                  w_clr_out,
+    // (* keep *): all 8 rows see the same weight stream, so the 512 w_out flops have
+    // identical D inputs across rows.  They are distinct registers (the neighbour-only
+    // weight pipeline of the handout); keep stops synthesis from merging them into one.
+    (* keep *) output reg  [`WGT_W-1:0]    w_out,
+    (* keep *) output reg                  w_valid_out,
+    (* keep *) output reg                  w_clr_out,
     // to South
     output reg  [`PIX_W-1:0]    p_out,
-    output reg                  p_valid_out,
+    (* keep *) output reg                  p_valid_out,
     output reg  [`ACC_W-1:0]    acc_r
 );
 

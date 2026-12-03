@@ -86,7 +86,7 @@ module ctrl_job (
     // ready is a flip-flop: it is 1 exactly when the next state is IDLE, so the
     // input rst_n has no combinational path to the output.  It resets to 0 and
     // rises one cycle after reset release; it falls on the edge that accepts a job.
-    reg ready_r;
+    (* keep *) reg ready_r;     // keep: this register is the isolation between rst_n and the ready port
     wire next_idle = ((st == S_IDLE) & ~accept) | ((st == S_WPACK) & pack_fin);
     always @(`ACCEL_RST_SENS) begin
         if (!rst_n) ready_r <= 1'b0;
