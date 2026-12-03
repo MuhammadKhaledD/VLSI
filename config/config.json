@@ -21,7 +21,7 @@
     "dir::../rtl/conv_accel.v"
   ],
   "CLOCK_PORT": "clk",
-  "CLOCK_PERIOD": 22,
+  "CLOCK_PERIOD": 13.0,
   "VDD_NETS": [
     "vccd1"
   ],
