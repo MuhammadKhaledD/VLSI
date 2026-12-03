@@ -61,7 +61,12 @@ module sys_array (
     localparam COLS = 8;
 
     // ---- drain sequencer ----------------------------------------------------------
-    reg       drain_active;
+    // drain_active drives the PE array (pe_drain, pe_en: ~1,600 loads).  drain_busy_q is a
+    // second flop with the same D, clock and reset that only feeds the feeder (drain_busy),
+    // so the feeder's control logic does not wait for the high-fanout net.  (* keep *) on
+    // both stops Yosys from merging the two identical registers.
+    (* keep *) reg drain_active;
+    (* keep *) reg drain_busy_q;
     reg       half;            // 0: columns 0..3, 1: columns 4..7
     reg [2:0] row_cnt;         // rows already shifted out
     reg       done_r;
@@ -73,11 +78,12 @@ module sys_array (
 
     assign drain_valid = drain_active;
     assign drain_done  = done_r;
-    assign drain_busy  = drain_active;
+    assign drain_busy  = drain_busy_q;
 
     always @(`ACCEL_RST_SENS) begin
         if (!rst_n) begin
             drain_active <= 1'b0;
+            drain_busy_q <= 1'b0;
             half         <= 1'b0;
             row_cnt      <= 3'd0;
             done_r       <= 1'b0;
@@ -85,6 +91,7 @@ module sys_array (
             done_r <= 1'b0;
             if (drain_start && !drain_active) begin
                 drain_active <= 1'b1;
+                drain_busy_q <= 1'b1;
                 half         <= 1'b0;
                 row_cnt      <= 3'd0;
             end else if (beat_acc) begin
@@ -93,6 +100,7 @@ module sys_array (
                     row_cnt <= row_cnt + 3'd1;
                     if (row_cnt == 3'd7) begin
                         drain_active <= 1'b0;
+                        drain_busy_q <= 1'b0;
                         done_r       <= 1'b1;
                     end
                 end
