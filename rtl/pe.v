@@ -53,23 +53,33 @@ module pe (
     wire [`WGT_W+`PIX_W-1:0] prod = w_in * p_in;      // 16-bit unsigned product
     wire                     mac  = w_valid & p_valid;
 
-    // Adder operand: the old sum, forced to 0 by w_clr.  In synthesis this is
-    // an explicit library AND gate (X = ~A_N & B) on every bit.  Left to the
-    // optimiser, the clear gets folded into XOR-like logic that still reads
-    // acc_r; that is correct for 0/1 but never resolves the unreset X in
-    // gate-level simulation.  An instantiated cell cannot be looked through.
-    wire [`ACC_W-1:0] acc_base;
+    // First tap of a tile (w_clr) replaces the old sum:  acc_mac = w_clr ? prod : acc_r + prod.
+    // The clear is applied AFTER the adder, so the late, high-fanout w_clr no longer enters
+    // the 24-bit carry chain (it only drives the final select).  In synthesis the select is
+    // an explicit library cell on every bit, because left to the optimiser it folds into
+    // logic that still reads acc_r and never resolves the unreset X in gate-level
+    // simulation.  mux2 (S = w_clr) passes A1 = product whatever A0 (the X sum) is; for
+    // the upper 8 bits A1 would be a constant 0, so an AND with ~w_clr is used instead
+    // (same result, no tie cell).  An instantiated cell cannot be looked through.
+    wire [`ACC_W-1:0] prod_ext = {8'd0, prod};
+    wire [`ACC_W-1:0] sum      = acc_r + prod_ext;
+    wire [`ACC_W-1:0] acc_mac;
 `ifdef SYNTHESIS
     genvar b;
     generate
-        for (b = 0; b < `ACC_W; b = b + 1) begin : g_base
+        for (b = 0; b < 16; b = b + 1) begin : g_mux
+            (* keep *) sky130_fd_sc_hd__mux2_1 u_clr (
+                .S(w_clr), .A0(sum[b]), .A1(prod_ext[b]), .X(acc_mac[b])
+            );
+        end
+        for (b = 16; b < `ACC_W; b = b + 1) begin : g_and
             (* keep *) sky130_fd_sc_hd__and2b_1 u_clr (
-                .A_N(w_clr), .B(acc_r[b]), .X(acc_base[b])
+                .A_N(w_clr), .B(sum[b]), .X(acc_mac[b])
             );
         end
     endgenerate
 `else
-    assign acc_base = w_clr ? {`ACC_W{1'b0}} : acc_r;
+    assign acc_mac = w_clr ? prod_ext : sum;
 
     // simulation only: make the unknown power-up value explicit
     initial acc_r = {`ACC_W{1'bx}};
@@ -95,7 +105,7 @@ module pe (
         if (drain_en)
             acc_r <= acc_n;
         else if (mac)
-            acc_r <= acc_base + {8'd0, prod};
+            acc_r <= acc_mac;
     end
 
 endmodule
