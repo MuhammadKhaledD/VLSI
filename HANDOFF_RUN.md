@@ -1,14 +1,15 @@
 # Handoff: full PnR / signoff run of `conv_accel`
 
-Goal: run the full LibreLane 3.0.14 flow on `main` (commit `d086b1a`, `CLOCK_PERIOD = 13.0`),
-check it, simulate the final netlist, and send the results back.
+Goal: run the full LibreLane 3.0.14 flow on `main` **after the audit merge** (top commit subject starts
+with `Audit pass:`; `CLOCK_PERIOD = 13.0`; every flow setting is in `config/config.json`), check it,
+simulate the final netlist, and send the results back.
 Run everything in **WSL Ubuntu-24.04, from the repository root**. The flow takes hours.
 
 ---
 
 ## 1. Pre-Flight Check & Repo Sync
 
-### 1.1 Clean tree and `main` at `d086b1a`
+### 1.1 Clean tree and `main` with the audit commit
 
 ```sh
 cd ~/vlsi/project                       # your clone
@@ -16,9 +17,9 @@ git status --short                      # must print nothing
 git fetch origin
 git checkout main
 git pull --ff-only origin main
-git rev-parse --short HEAD              # must print: d086b1a
-git log -n 4 --oneline
-grep '"CLOCK_PERIOD"' config/config.json   # must show 13.0
+git log -n 4 --oneline                  # the audit commit ("Audit pass: ...") must be on top
+grep -E '"(CLOCK_PERIOD|MAX_TRANSITION_CONSTRAINT|GRT_ALLOW_CONGESTION|RUN_POST_GRT_RESIZER_TIMING|GRT_RESIZER_HOLD_SLACK_MARGIN)"' \
+  config/config.json                    # must show 13.0, 0.8, true, true, 0.25
 ```
 
 If WSL git cannot reach GitHub (no credentials, fetch hangs), pull with **Windows git** on the same
@@ -71,6 +72,11 @@ nix-shell <SHELL_NIX> --run \
 ```
 
 - The run is written to `config/runs/full/`; the final views end up in `config/runs/full/final/`.
+- Do **not** add `-c` overrides: `config/config.json` now holds everything the last run needed on the
+  command line (`MAX_TRANSITION_CONSTRAINT` 0.8, `GRT_ALLOW_CONGESTION`) plus the timing settings of the
+  audit: resizer and hold checks on the TT corners only, setup/hold margins, a hold/setup repair after
+  global routing, and the delay cells `clkdlybuf4s*`/`dlymetal6s*` excluded from buffering.
+- The resizer steps now take minutes instead of about an hour (TT corners only).
 - The KLayout render step is already switched off in `config/config.json` (it crashed the flow earlier).
 - Optional: add `-j 4` to the `librelane` command to cap CPU use if the machine is unstable.
 - Keep the terminal open and the PC awake. Do not start other heavy jobs.
@@ -150,6 +156,8 @@ print(f"CLOCK_PERIOD {T} ns | setup ws {ws:.3f} ns | hold ws {hs:.3f} ns | r2r {
 print(f"period {T - ws:.3f} ns | p6 cycles {cyc} | time {t * 1e3:.4f} ms")
 print(f"area {area:.4f} mm2 (stdcell {m['design__instance__area__stdcell']:.0f} + macros {m['design__instance__area__macros']:.0f} um2)")
 print(f"power {pw * 1e3:.2f} mW | energy {pw * t * 1e6:.2f} uJ")
+for c in ('min_tt_025C_1v80', 'max_tt_025C_1v80'):
+    print(f"hold ws {c} {m['timing__hold__ws__corner:' + c]:.3f} ns")
 for k, v in sorted(m.items()):
     if re.search(r'drc|lvs|antenna|xor', k) and isinstance(v, (int, float)):
         print(f"{k} = {v}")
@@ -162,26 +170,27 @@ EOF
 
 | Step | What to check | Expected |
 |---|---|---|
-| Flow | `tail -3 full_run.log`, then `ls config/runs/full/final/` | No `ERROR`, the flow ran to its last step, and `final/` exists with `gds/`, `nl/`, `lef/`, `def/`, `metrics.json` |
+| Flow | `tail -3 full_run.log`, then `ls config/runs/full/final/` | The flow ran to its last step and `final/` exists with `gds/`, `nl/`, `lef/`, `def/`, `metrics.json`. The only deferred error allowed is the Magic DRC count inside the SRAM macros (DRC row); no setup or hold error |
 | Setup timing | `setup ws` printed by Step 3 (TT corner) | **>= 0.0 ns** |
-| Hold timing | `hold ws` printed by Step 3 (TT corner) | **>= 0.0 ns** |
-| Violations | `timing__setup_vio__count*` and `timing__hold_vio__count*` in `metrics.json` at TT | `0` |
-| DRC (Magic and KLayout) | the `drc` lines printed by Step 3 | all `0` |
+| Hold timing | the three `hold ws` values printed by Step 3 (nom/min/max TT) | **>= 0.0 ns** at all three (the config leaves ~0.25 ns of hold margin after global routing) |
+| Violations | `timing__setup_vio__count*` and `timing__hold_vio__count*` in `metrics.json` at the three TT corners | `0` (ss/ff corners may show violations: the SRAM `.lib` is TT-only, timing is graded at TT, and the flow checks TT only) |
+| DRC (Magic and KLayout) | the `drc` lines printed by Step 3 | KLayout `0`. Magic: about 15.96 million, all inside the four OpenRAM macros (last run: 15,963,402). A clearly different count means errors outside the macros: send the report |
 | LVS | the `lvs` lines printed by Step 3 | `0` |
 | Antenna | the `antenna` lines printed by Step 3 | `0` violating nets |
 | XOR | the `xor` lines printed by Step 3 | `0` |
 | Gate-level simulation | last lines of `sim/out/gls/check.log` | `tests passed: 6 of 6` |
-| p6 cycles | `p6 cycles` printed by Step 3 | **29002** (job 0 = 5078, job 1 = 23924); the same as RTL simulation |
+| p6 cycles | `p6 cycles` printed by Step 3 | **25422** (job 0 = 4646, job 1 = 20776); the same as RTL simulation |
 | No X states | `grep -cE '^[0-9a-fA-F]*[xXzZ][0-9a-fA-FxXzZ]*$' sim/out/gls/p?.out` | `0` for every file; also `grep -c "interface error" sim/out/gls/p6.log` should show 0 errors |
 
 A few notes:
 
-- The 29002 cycles come from RTL simulation. A different count in gate-level simulation points to
+- The 25422 cycles come from RTL simulation. A different count in gate-level simulation points to
   a netlist or testbench problem; do not just record it.
 - The flow's own pass/fail does not guarantee clean DRC/LVS/antenna: read the numbers above.
   If a check is not clean, send the report anyway (Section 4); do not rerun blindly.
-- If setup slack is much larger than 0, `CLOCK_PERIOD` can be lowered to (period achieved + small
-  margin) for a better Time score. That is a separate decision; tell us before changing the config.
+- Do **not** lower `CLOCK_PERIOD` because setup slack is large. `power__total` is reported at
+  `CLOCK_PERIOD`, so a shorter period raises power and energy, while Time (`cycles × (CLOCK_PERIOD − ws)`)
+  only improves if the paths themselves get faster. Leave the config as it is; tell us before changing it.
 
 ---
 

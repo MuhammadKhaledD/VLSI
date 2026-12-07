@@ -21,7 +21,8 @@
 //   4. image reads over 8 channels: every (row, word) once, then random ones,
 //      with random request timing; each response is checked against the golden
 //      image (lanes with x >= N are ignored), per-bank arbitration is checked
-//      (at most one grant per bank, a bank with requests always grants one).
+//      (grants per bank <= read ports: 1 while loading, 2 once `loaded`; a bank
+//      with requests uses min(requests, ports) of them).
 // Jobs run back to back without reset.  Also: reset values of every status
 // output, no X on loaded/ready, and a load of every image size 16..64.
 // ============================================================================
@@ -277,8 +278,7 @@ module tb_mem;
     reg [5:0] e2y [0:7];
     reg [3:0] e1x [0:7];
     reg [3:0] e2x [0:7];
-    integer mi, ln, xcol, g0c, g1c;
-    reg     pend0, pend1;
+    integer mi, ln, xcol, g0c, g1c, n0c, n1c, lim;
 
     always @(posedge clk) begin
         if (rst_n && img_test) begin
@@ -308,10 +308,12 @@ module tb_mem;
                 e2x[mi] = e1x[mi];
             end
             // 3) grants at this edge, arbitration checks
-            e1v = 8'd0; g0c = 0; g1c = 0; pend0 = 1'b0; pend1 = 1'b0;
+            //    read ports per bank: 1 (port 1) while loading, 2 (ports 0 and 1) once loaded
+            e1v = 8'd0; g0c = 0; g1c = 0; n0c = 0; n1c = 0;
+            lim = (i_loaded === 1'b1) ? 2 : 1;
             for (mi = 0; mi < 8; mi = mi + 1) begin
-                if (rq_valid[mi] && !(rq_y[6*mi] ^ rq_wx[4*mi])) pend0 = 1'b1;
-                if (rq_valid[mi] &&  (rq_y[6*mi] ^ rq_wx[4*mi])) pend1 = 1'b1;
+                if (rq_valid[mi] && !(rq_y[6*mi] ^ rq_wx[4*mi])) n0c = n0c + 1;
+                if (rq_valid[mi] &&  (rq_y[6*mi] ^ rq_wx[4*mi])) n1c = n1c + 1;
                 if (rq_ready[mi] && !rq_valid[mi]) begin
                     errors = errors + 1;
                     $display("ERROR t=%0t: ch%0d rq_ready without rq_valid", $time, mi);
@@ -324,13 +326,14 @@ module tb_mem;
                     if (rq_y[6*mi] ^ rq_wx[4*mi]) g1c = g1c + 1; else g0c = g0c + 1;
                 end
             end
-            if (g0c > 1 || g1c > 1) begin
+            if (g0c > lim || g1c > lim) begin
                 errors = errors + 1;
-                $display("ERROR t=%0t: more than one grant per bank", $time);
+                $display("ERROR t=%0t: more grants in a bank than read ports (%0d/%0d, limit %0d)",
+                         $time, g0c, g1c, lim);
             end
-            if ((pend0 && g0c == 0) || (pend1 && g1c == 0)) begin
+            if (g0c < ((n0c < lim) ? n0c : lim) || g1c < ((n1c < lim) ? n1c : lim)) begin
                 errors = errors + 1;
-                $display("ERROR t=%0t: bank with requests granted nothing", $time);
+                $display("ERROR t=%0t: bank with requests left a read port idle", $time);
             end
         end
     end

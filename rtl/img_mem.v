@@ -249,105 +249,192 @@ module img_mem (
         end
     endgenerate
 
-    function [3:0] pick;                   // {found, lowest requesting channel}
+    // Per bank, urgent (demand) requests win before speculative ones, and inside
+    // each class the lowest channel wins.  Port 1 reads the first winner.  Once the
+    // image is loaded (loaded_r = 1: no write is accepted or pending, so port 0 is
+    // free until the next job_start), port 0 reads the second winner: the best of
+    // the bank's other requests by the same rule.
+    // For timing, both winners are computed in parallel and kept one-hot, and the
+    // read addresses are AND-OR selects over them (no index decode on the path):
+    //   U = urgent requests, N = the others; a, a2 = lowest and second-lowest bit
+    //   of U; b, b2 = the same for N.  The first winner is a if U != 0, else b; the
+    //   second is a2 if U has two or more bits, b if it has exactly one, else b2.
+    // A channel requests one word, so it lives in one bank and gets at most one
+    // grant per cycle.
+    function [7:0] low1;                   // lowest set bit of r, one-hot (0 if none)
         input [7:0] r;
         integer k;
-        reg     f;
+        reg     seen;
         begin
-            pick = 4'd0;
-            f    = 1'b0;
-            for (k = 0; k < 8; k = k + 1)
-                if (r[k] && !f) begin
-                    f    = 1'b1;
-                    pick = {1'b1, k[2:0]};
-                end
+            low1 = 8'd0;
+            seen = 1'b0;
+            for (k = 0; k < 8; k = k + 1) begin
+                low1[k] = r[k] & ~seen;
+                seen    = seen | r[k];
+            end
         end
     endfunction
 
-    // urgent (demand) requests win a bank before speculative ones; inside each
-    // class the lowest channel wins
-    wire [3:0] g0u = pick(req_b0 & rq_urgent);
-    wire [3:0] g0s = pick(req_b0);
-    wire [3:0] g1u = pick(req_b1 & rq_urgent);
-    wire [3:0] g1s = pick(req_b1);
-    wire [3:0] g0  = g0u[3] ? g0u : g0s;
-    wire [3:0] g1  = g1u[3] ? g1u : g1s;
-    wire [2:0] ch0 = g0[2:0];
-    wire [2:0] ch1 = g1[2:0];
-    wire [5:0] y0  = rq_y[6*ch0 +: 6];
-    wire [3:0] x0  = rq_wx[4*ch0 +: 4];
-    wire [5:0] y1  = rq_y[6*ch1 +: 6];
-    wire [3:0] x1  = rq_wx[4*ch1 +: 4];
+    function [7:0] win1;                   // first winner, one-hot (0 if none)
+        input [7:0] req;
+        input [7:0] urg;
+        begin
+            win1 = (|(req & urg)) ? low1(req & urg) : low1(req);   // U = 0: req = N
+        end
+    endfunction
+
+    function [7:0] win2;                   // second winner, one-hot (0 if none)
+        input [7:0] req;
+        input [7:0] urg;
+        reg   [7:0] u, n, a, a2, b, b2;
+        begin
+            u    = req & urg;
+            n    = req & ~urg;
+            a    = low1(u);
+            a2   = low1(u & ~a);
+            b    = low1(n);
+            b2   = low1(n & ~b);
+            win2 = (|a2) ? a2 : ((|u) ? b : b2);
+        end
+    endfunction
+
+    function [2:0] enc8;                   // index of the set bit of a one-hot vector
+        input [7:0] v;
+        enc8 = {v[4] | v[5] | v[6] | v[7], v[2] | v[3] | v[6] | v[7], v[1] | v[3] | v[5] | v[7]};
+    endfunction
+
+    function [8:0] raddr;                  // read address {y, wx[3:1]} of a one-hot channel
+        input [7:0]     v;
+        input [8*6-1:0] ys;
+        input [8*4-1:0] wxs;
+        integer k;
+        begin
+            raddr = 9'd0;
+            for (k = 0; k < 8; k = k + 1)
+                raddr = raddr | ({9{v[k]}} & {ys[6*k +: 6], wxs[4*k+1 +: 3]});
+        end
+    endfunction
+
+    wire [7:0] f_b0  = win1(req_b0, rq_urgent);          // port 1 winner, one-hot
+    wire [7:0] f_b1  = win1(req_b1, rq_urgent);
+    wire [7:0] s_b0  = win2(req_b0, rq_urgent);          // port 0 winner, one-hot
+    wire [7:0] s_b1  = win2(req_b1, rq_urgent);
+    wire       g0    = |f_b0;                            // bank 0, port 1 reads
+    wire       g1    = |f_b1;
+    wire       p0r0  = loaded_r & (|s_b0);               // bank 0, port 0 reads
+    wire       p0r1  = loaded_r & (|s_b1);
+    wire [2:0] ch0   = enc8(f_b0);                       // for the grant registers
+    wire [2:0] ch1   = enc8(f_b1);
+    wire [2:0] dh0   = enc8(s_b0);
+    wire [2:0] dh1   = enc8(s_b1);
+    wire [8:0] ra1_0 = raddr(f_b0, rq_y, rq_wx);
+    wire [8:0] ra1_1 = raddr(f_b1, rq_y, rq_wx);
+    wire [8:0] ra0_0 = raddr(s_b0, rq_y, rq_wx);
+    wire [8:0] ra0_1 = raddr(s_b1, rq_y, rq_wx);
+
+    // port 0: writes while loading, reads after (web0 = 1: read)
+    wire       pcsb0_0 = loaded_r ? ~p0r0 : csb0_0;
+    wire       pcsb0_1 = loaded_r ? ~p0r1 : csb0_1;
+    wire [8:0] pad0_0  = loaded_r ? ra0_0 : ad0_0;
+    wire [8:0] pad0_1  = loaded_r ? ra0_1 : ad0_1;
 
     wire [31:0] dout1_0;
     wire [31:0] dout1_1;
+    wire [31:0] dout0_0;
+    wire [31:0] dout0_1;
 
     sky130_sram_2kbyte_1rw1r_32x512_8 u_bank0 (
         .clk0   (clk),
-        .csb0   (csb0_0),
-        .web0   (1'b0),
+        .csb0   (pcsb0_0),
+        .web0   (loaded_r),
         .wmask0 (wm0_0),
-        .addr0  (ad0_0),
+        .addr0  (pad0_0),
         .din0   (di0_0),
-        .dout0  (),
+        .dout0  (dout0_0),
         .clk1   (clk),
-        .csb1   (~g0[3]),
-        .addr1  ({y0, x0[3:1]}),
+        .csb1   (~g0),
+        .addr1  (ra1_0),
         .dout1  (dout1_0)
     );
 
     sky130_sram_2kbyte_1rw1r_32x512_8 u_bank1 (
         .clk0   (clk),
-        .csb0   (csb0_1),
-        .web0   (1'b0),
+        .csb0   (pcsb0_1),
+        .web0   (loaded_r),
         .wmask0 (wm0_1),
-        .addr0  (ad0_1),
+        .addr0  (pad0_1),
         .din0   (di0_1),
-        .dout0  (),
+        .dout0  (dout0_1),
         .clk1   (clk),
-        .csb1   (~g1[3]),
-        .addr1  ({y1, x1[3:1]}),
+        .csb1   (~g1),
+        .addr1  (ra1_1),
         .dout1  (dout1_1)
     );
 
-    // grant registers: which channel owns each bank's read data one cycle later
+    // grant registers: which channel owns each port's read data one cycle later
     // fsm_encoding none: these 3-bit registers are only compared with channel numbers;
     // without the attribute Yosys' FSM extraction takes them for state registers and
     // crashes (consteval.h assertion) in the LibreLane 3.0.14 synthesis step.
-    reg       gq_v0, gq_v1;
+    reg       gq_v0, gq_v1, hq_v0, hq_v1;
     (* fsm_encoding = "none" *) reg [2:0] gq_c0;
     (* fsm_encoding = "none" *) reg [2:0] gq_c1;
+    (* fsm_encoding = "none" *) reg [2:0] hq_c0;
+    (* fsm_encoding = "none" *) reg [2:0] hq_c1;
 
     always @(`ACCEL_RST_SENS) begin
         if (!rst_n) begin
             gq_v0 <= 1'b0;
             gq_v1 <= 1'b0;
+            hq_v0 <= 1'b0;
+            hq_v1 <= 1'b0;
         end else begin
-            gq_v0 <= g0[3];
-            gq_v1 <= g1[3];
+            gq_v0 <= g0;
+            gq_v1 <= g1;
+            hq_v0 <= p0r0;
+            hq_v1 <= p0r1;
         end
     end
     always @(posedge clk) begin
         gq_c0 <= ch0;
         gq_c1 <= ch1;
+        hq_c0 <= dh0;
+        hq_c1 <= dh1;
     end
+
+`ifndef SYNTHESIS
+    // once loaded, port 0 only reads: no write may be requested then (it would be
+    // dropped); a channel never gets two grants
+    always @(posedge clk) begin
+        if (rst_n) begin
+            if (loaded_r && (!csb0_0 || !csb0_1))
+                $display("ERROR t=%0t: img_mem: write requested while loaded (port 0 reads)", $time);
+            if ((p0r0 && (f_b0 & s_b0) != 8'd0) || (p0r1 && (f_b1 & s_b1) != 8'd0))
+                $display("ERROR t=%0t: img_mem: one channel granted twice in a bank", $time);
+        end
+    end
+`endif
 
     generate
         for (i = 0; i < 8; i = i + 1) begin : g_ch
             wire        sel0 = gq_v0 && (gq_c0 == i);
             wire        sel1 = gq_v1 && (gq_c1 == i);
+            wire        sel2 = hq_v0 && (hq_c0 == i);
+            wire        sel3 = hq_v1 && (hq_c1 == i);
             reg  [31:0] cap_r;
             reg         rv_r;
 
-            assign rq_ready[i] = (g0[3] && (ch0 == i)) || (g1[3] && (ch1 == i));
+            assign rq_ready[i] = f_b0[i] | f_b1[i] | (loaded_r & (s_b0[i] | s_b1[i]));
 
+            // at most one of sel0..sel3 is set (one grant per channel and cycle):
+            // an AND-OR select instead of a priority chain
             always @(posedge clk) begin
-                if (sel0 & rsp_take[i])      cap_r <= dout1_0;
-                else if (sel1 & rsp_take[i]) cap_r <= dout1_1;
+                if ((sel0 | sel1 | sel2 | sel3) & rsp_take[i])
+                    cap_r <= ({32{sel0}} & dout1_0) | ({32{sel1}} & dout1_1) |
+                             ({32{sel2}} & dout0_0) | ({32{sel3}} & dout0_1);
             end
             always @(`ACCEL_RST_SENS) begin
                 if (!rst_n) rv_r <= 1'b0;
-                else        rv_r <= (sel0 | sel1) & rsp_take[i];
+                else        rv_r <= (sel0 | sel1 | sel2 | sel3) & rsp_take[i];
             end
 
             assign rsp_data[32*i +: 32] = cap_r;
