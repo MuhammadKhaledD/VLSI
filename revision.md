@@ -191,7 +191,9 @@ were deleted at 22:45 after their results were logged here; partial-run reports 
 | REG-FINAL | 12-07 22:35 | Full RTL regression of the final RTL (R1 + R3 + R3t, HEAD `sys_array`/`pe`), `JOBS=2 sh sim/run_all.sh`, 21:50-22:35 (45.5 min), log `sim/out/regress_FINAL.log`. Compiled before the L1 rename and the V1 check (both proven no-ops for the design; re-run below) | **ALL PASS**: unit TBs 8/8 (TB_RESCALE, TB_IN_UNPACK, TB_OUT_PACK, TB_SYS_ARRAY 5,849, TB_MEM 69,727, TB_PROTOCOL, TB_CTRL_UNIT, TB_CTRL_SYS); top level **19/19** (p1 384, p2 772, p3 2,913, p4 381/3,535/384, p5 1,520, **p6 4,646 + 20,776 = 25,422**, 12 `gen_*`/`mine_*` tests); 0 ERROR lines | – | – | – | – | – | PASS |
 | REG-FINAL2 | 12-07 23:33 | Full RTL regression **on the exact files committed** (after L1 + V1), `JOBS=2 sh sim/run_all.sh`, 22:36-23:33 (57 min, shared the CPU with GLS-FINAL p6), log `sim/out/regress_FINAL2.log` | **ALL PASS**: unit TBs 8/8 (TB_MEM 69,727 with the V1 check, TB_SYS_ARRAY 5,849); top level **19/19**; p1 384, p2 772, p3 2,913, p4 381/3,535/384, p5 1,520, **p6 4,646 + 20,776 = 25,422**; **0 ERROR lines** in all logs | – | – | – | – | – | **PASS** |
 | GLS-FINAL | 12-07 22:38 | Gate-level sim of P-FINAL's **post-GRT netlist** (`43-openroad-resizertimingpostgrt/conv_accel.nl.v`: synthesized + resized + 1,489 hold buffers), kit TB, `-DFUNCTIONAL -DUNIT_DELAY=#1`, sky130 cell models, PDK SRAM models (HANDOFF step 2 recipe), `/tmp/gls_final/` | **p1, p2, p4, p5: 4/4 PASS**, cycles identical to RTL (384, 772, 381/3,535/384, 1,520), 0 X/Z output words, "0 interface errors" in every log; then p3 and p6 (22:38-22:50): **6/6 PASS**, p3 2,913, **p6 4,646 + 20,776 = 25,422 cycles = RTL**, 0 X/Z output words, 0 interface errors in all six logs | – | – | – | – | – | **PASS (6/6)** |
+| G1 | 12-07 23:45 | **Wrap-up request.** `config/config.json`: `"PRIMARY_GDSII_STREAMOUT_TOOL": "klayout"` added (`CLOCK_PERIOD` stays 13.0). Checked in LibreLane 3.0.14 source: a PDK variable (default `magic`) the design config may override; with `klayout`, `KLayout.StreamOut` writes the primary GDS (Magic's stays as `MAG_GDS`); `KLayout.DRC` and `Magic.DRC` read the primary GDS, `KLayout.XOR` compares `MAG_GDS` with `KLAYOUT_GDS` (unchanged). This automates what the teammate did by hand in the baseline (KLayout DRC on the KLayout GDS, because Magic's GDS has 25 top cells). Config load check (`p_lint3`, lint steps only, deleted afterwards): resolved `PRIMARY_GDSII_STREAMOUT_TOOL = klayout`, lint 0 errors / 44 warnings; the only config warning is the old one for `PL_RESIZER_DESIGN_OPTIMIZATIONS` (deprecated alias of `RUN_POST_GPL_DESIGN_REPAIR`, same behaviour, left as is). `HANDOFF_RUN.md`: pre-flight grep includes the new key; Step 1 explains the KLayout primary GDS; **new Step 4** streams `drc.magic.rpt` (several GB) once and counts error boxes outside the 4 macro boxes (placement from `config.json`, sizes from the PDK LEFs: 479.78 × 397.5 µm and 683.1 × 416.54 µm), tested verbatim on a synthetic report (5 boxes, the 2 outside found); checklist and deliverables updated; the pre-flight `git log` line now expects the wrap-up commit on top (23:58). Untestable here: the streamout/DRC steps themselves (signoff) | – | config load only | – | – | – | – | KEEP |
 | H1 | 12-07 21:58 | `HANDOFF_RUN.md` brought in line with this pass: run on `main` after the audit merge (top commit `Audit pass: ...`) instead of `d086b1a`; pre-flight grep of the 5 key config values; "no `-c` overrides, all settings in `config.json`"; Step 3 also prints min_tt / max_tt hold ws; checklist: hold ≥ 0 at the three TT corners, ss/ff violations expected and unchecked, KLayout DRC 0 and Magic DRC ≈ 15.96 M inside the macros (was "all 0"), p6 **25,422** (4,646 + 20,776) instead of 29,002 (confirmed by REG-FINAL); the "lower `CLOCK_PERIOD`" advice replaced by "do not lower it" with the reason | – | – | – | – | – | – | docs |
+| D1 | 12-07 23:56 | **`docs/design.md` (new)**, written against the spec's list: architecture (dataflow, mapping, tiling, large kernels, 6 KB memory, controller) with the numbers behind each choice; optimisations kept (R1, R3 + R3t, C-FINAL, KLayout GDS) and reverted (R4); flip-flops per block (hierarchical Yosys run of the final RTL: total 4,164; LibreLane's flattened synthesis 4,078 + 8 ICGs); Baseline vs P-FINAL table (§3 of this file); submitted-run table with `[TBD after full signoff run]` placeholders; waivers (Magic DRC inside the 4 OpenRAM macros with the baseline evidence, hold checked at TT only, slew/cap/fanout warnings); the `.lib` side effect (tables indexed to 0.04 ns, checked in `config/lib/`); team and bonus marked `[TBD by the team]`. Every claim checked against the RTL headers, this file and the spec text; fixed while checking: post-CTS resizer time 52.7 min (P-B0), the equivalence vectors (65,536 pairs × 4 bank splits × loaded/not loaded), the 39k µm² saving (TT-only resizer + exclusion; exclusion alone 21.5k). Found, not changed: the header comment of `rtl/img_mem.v` (lines 30-31) still describes one read port per bank (S1); the R3 behaviour is documented in the body (line 254) | – | – | – | – | – | – | docs |
 
 ---
 
@@ -260,15 +262,20 @@ per-row weight-pipeline flops).
    deferred error, or set `MAGIC_DRC_USE_GDS: false` (Magic then checks the macros as LEF abstracts; KLayout DRC still checks the
    full GDS). Signoff steps could not be run in this pass, so neither option is tested here. Recommendation: the config option plus
    a sentence in `docs/design.md`, because a flow that ends in `ERROR` risks the "clean flow" condition.
+   **Decided at wrap-up (user): the waiver.** It is in `docs/design.md` §6 with the baseline evidence; `HANDOFF_RUN.md` Step 4
+   produces the evidence for the submitted run. `MAGIC_DRC_USE_GDS` keeps its default, so the run is expected to end with this one
+   deferred error (the only one the HANDOFF checklist allows).
 2. **GDS for KLayout DRC.** Last run KLayout could not read Magic's GDS (25 top cells) and the KLayout GDS was used by hand.
    `PRIMARY_GDSII_STREAMOUT_TOOL: "klayout"` makes that the flow's own behaviour. Untested here (signoff).
+   **Applied at wrap-up (G1).**
 3. **`CLOCK_PERIOD`.** Kept at 13.0. The worst paths are the half-cycle SRAM reads (`dout` → `cap_r`), for which the graded period is
    `CLOCK_PERIOD/2 + d` (d ≈ 2.9 ns). Lowering the constraint would shorten Time by half the reduction while `power__total` grows as
    1/`CLOCK_PERIOD`: e.g. 11.0 ns → Time ≈ −10 %, power ≈ +18 %, energy ≈ +7 % (full-cycle paths ≈ 8.5 ns would then limit). Not a
    clear win against unknown competitors, so not done; it is a one-line change if the team wants it, but needs a new run.
 4. **Missing deliverables (−2 Quality each):** `docs/design.md` (must also hold the waivers: Magic DRC, `HOLD_VIOLATION_CORNERS` =
    TT only because the SRAM `.lib` is TT-only at every corner and timing is graded at TT) and `final/` (copy of the teammate's
-   final run of this commit).
+   final run of this commit). **`docs/design.md` drafted at wrap-up (D1)**; its `[TBD ...]` placeholders and `final/` come from
+   the full run.
 5. **Single array clock (R4) as a later option:** saves ~250 hold buffers, but only with the weight-pipeline flops protected from
    `opt_merge` (e.g. instantiated `dfrtp` cells). Not worth the risk before submission.
 
@@ -276,19 +283,22 @@ per-row weight-pipeline flops).
 
 ## Resume Point
 
-- **Branch:** `audit/final-pass` (from `d7b2ff9`). Everything below is committed there as one commit, subject
-  `Audit pass: dual-port image reads, kernel port 0, final flow config`. **Nothing pushed; `main` untouched.**
-  `config/runs` is a symlink to `/mnt/d/vlsi_runs` and `config/exp_c2.json`, `exp_c3.json`, `exp_c3b.json` are experiment
-  configs (all git-excluded, not committed).
-- **Applied in the working tree (final candidate = P-FINAL):** `rtl/kern_mem.v` (R1), `rtl/img_mem.v` (R3 + R3t + L1 + V1),
-  `tb/tb_mem.v` (R3 contract), `config/config.json` (C-FINAL), `HANDOFF_RUN.md` (H1), `revision.md` (new).
-  `rtl/sys_array.v`, `rtl/pe.v` = HEAD (R4 reverted). Scratch `sim/out_*` folders deleted.
+- **Branch:** `audit/final-pass` (from `d7b2ff9`), two commits: `5719609` `Audit pass: dual-port image reads, kernel port 0,
+  final flow config`, then the wrap-up commit `Wrap-up: KLayout primary GDS, Magic DRC evidence step, design document`
+  (G1 + D1). **Wrap-up (user request, 12-07 23:45-23:59): the branch is pushed to `origin/audit/final-pass`; `main` is
+  untouched** (merge only after the user's review). `config/runs` is a symlink to `/mnt/d/vlsi_runs` and
+  `config/exp_c2.json`, `exp_c3.json`, `exp_c3b.json` are experiment configs (all git-excluded, not committed).
+- **Applied (final candidate = P-FINAL):** `rtl/kern_mem.v` (R1), `rtl/img_mem.v` (R3 + R3t + L1 + V1),
+  `tb/tb_mem.v` (R3 contract), `config/config.json` (C-FINAL + G1), `HANDOFF_RUN.md` (H1 + G1), `revision.md`,
+  `docs/design.md` (D1). `rtl/sys_array.v`, `rtl/pe.v` = HEAD (R4 reverted). Scratch `sim/out_*` folders deleted.
 - **Verified:** REG-FINAL2 full regression of the committed files ALL PASS (19/19 + 8/8 unit TBs, p6 25,422, 0 ERROR lines);
   GLS-FINAL 6/6 PASS on P-FINAL's post-GRT netlist (p6 25,422 = RTL, 0 X/Z); lint 0 errors / 44 warnings; exhaustive
   arbitration equivalence (0 mismatches); P-FINAL partial PnR (§3).
 - **Outside the repo:** `/home/eladl/vlsi/wt_base` (HEAD + exp configs) and `/home/eladl/vlsi/wt_r3` (R1 + R4 + serial R3,
   reference of the equivalence check, holds `regress_R3.log`) can be deleted after review; partial runs in `/mnt/d/vlsi_runs/p_*`.
-- **Nothing is running.** This pass is complete.
-- **Next action (team):** review this file and the diff of the audit commit; decide the §4 items (Magic DRC handling, KLayout
-  GDS, `docs/design.md`, `final/`); then merge `audit/final-pass` into `main`, push, and run `HANDOFF_RUN.md` (full flow +
-  GLS) on the teammate's machine. Expect setup ws ≥ 0 with margin, hold ≥ 0 at the three TT corners, p6 25,422 in GLS.
+- **Nothing is running.** This pass, including the wrap-up, is complete.
+- **Next action (team):** review this file, `docs/design.md` and the two commits; after the user's OK, merge
+  `audit/final-pass` into `main` and run `HANDOFF_RUN.md` (full flow + GLS + Step 4) on the teammate's machine. Expect setup
+  ws ≥ 0 with margin, hold ≥ 0 at the three TT corners, p6 25,422 in GLS, KLayout DRC 0 and Magic DRC errors only inside the
+  macros. Then fill the `[TBD ...]` entries of `docs/design.md` (§5.2, §6, §8, §9) and add `final/`. Optional, comment only:
+  update the stale read-port sentence in the header of `rtl/img_mem.v` (D1).

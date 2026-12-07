@@ -17,9 +17,9 @@ git status --short                      # must print nothing
 git fetch origin
 git checkout main
 git pull --ff-only origin main
-git log -n 4 --oneline                  # the audit commit ("Audit pass: ...") must be on top
-grep -E '"(CLOCK_PERIOD|MAX_TRANSITION_CONSTRAINT|GRT_ALLOW_CONGESTION|RUN_POST_GRT_RESIZER_TIMING|GRT_RESIZER_HOLD_SLACK_MARGIN)"' \
-  config/config.json                    # must show 13.0, 0.8, true, true, 0.25
+git log -n 4 --oneline                  # must list "Wrap-up: ..." and "Audit pass: ..." at the top (or their merge commit above them)
+grep -E '"(CLOCK_PERIOD|MAX_TRANSITION_CONSTRAINT|GRT_ALLOW_CONGESTION|RUN_POST_GRT_RESIZER_TIMING|GRT_RESIZER_HOLD_SLACK_MARGIN|PRIMARY_GDSII_STREAMOUT_TOOL)"' \
+  config/config.json                    # must show 13.0, 0.8, true, true, 0.25, "klayout"
 ```
 
 If WSL git cannot reach GitHub (no credentials, fetch hangs), pull with **Windows git** on the same
@@ -77,6 +77,10 @@ nix-shell <SHELL_NIX> --run \
   audit: resizer and hold checks on the TT corners only, setup/hold margins, a hold/setup repair after
   global routing, and the delay cells `clkdlybuf4s*`/`dlymetal6s*` excluded from buffering.
 - The resizer steps now take minutes instead of about an hour (TT corners only).
+- The primary GDS now comes from KLayout (`PRIMARY_GDSII_STREAMOUT_TOOL: "klayout"`). KLayout DRC, Magic DRC
+  and `final/gds/conv_accel.gds` all use it, so the manual GDS swap and state merge of the last run are not
+  needed (Magic's GDS has 25 top cells, which the KLayout DRC script rejects). Magic still streams its own
+  GDS for the XOR check.
 - The KLayout render step is already switched off in `config/config.json` (it crashed the flow earlier).
 - Optional: add `-j 4` to the `librelane` command to cap CPU use if the machine is unstable.
 - Keep the terminal open and the PC awake. Do not start other heavy jobs.
@@ -164,6 +168,49 @@ for k, v in sorted(m.items()):
 EOF
 ```
 
+### Step 4: Magic DRC evidence for the waiver
+
+Magic reports millions of DRC errors inside the OpenRAM SRAM macros (last run: 15,963,402, all inside). The waiver in
+`docs/design.md` needs this run's count and proof that none lie outside the macros. The report is several GB, so the
+script below streams it once (a few minutes) and prints only a summary. Run it after Step 2 (it writes to `sim/out/gls/`).
+
+```sh
+cd ~/vlsi/project
+python3 - <<'EOF' | tee sim/out/gls/magic_drc_outside.txt
+import collections, glob, json, os, re
+R = 'config/runs/full'
+pdk = glob.glob(os.path.expanduser('~/.ciel/ciel/sky130/versions/*/sky130A'))[0]
+boxes = []
+for name, m in json.load(open('config/config.json'))['MACROS'].items():
+    lef = open(f'{pdk}/libs.ref/sky130_sram_macros/lef/{name}.lef').read()
+    w, h = map(float, re.search(r'SIZE\s+([\d.]+)\s+BY\s+([\d.]+)', lef).groups())
+    for p in m['instances'].values():
+        x, y = p['location']                        # orientation N: lower-left corner
+        boxes.append((x, y, x + w, y + h))
+rpt = glob.glob(f'{R}/*-magic-drc/reports/drc.magic.rpt')[0]
+total = outside = 0
+rule = None
+out_rules = collections.Counter()
+with open(rpt) as fh:
+    for line in fh:
+        f = line.split()
+        if len(f) == 4 and all(t.endswith('um') for t in f):
+            x1, y1, x2, y2 = (float(t[:-2]) for t in f)
+            total += 1
+            if not any(a <= x1 and b <= y1 and x2 <= c and y2 <= d for a, b, c, d in boxes):
+                outside += 1
+                out_rules[rule] += 1
+        elif f and not line.startswith('-'):
+            rule = line.strip()
+print(f'Magic DRC error boxes: {total}; outside the {len(boxes)} SRAM macros: {outside}')
+for r, n in out_rules.most_common(10):
+    print(f'  {n:8d}  {r}')
+EOF
+```
+
+Expected: the box count equals `magic__drc_error__count` in `metrics.json`, and `outside the 4 SRAM macros: 0`.
+Any box outside the macros is a real error in our layout: send the printed rules.
+
 ---
 
 ## 3. Verification Checklist (How to Confirm Everything Passed)
@@ -174,7 +221,7 @@ EOF
 | Setup timing | `setup ws` printed by Step 3 (TT corner) | **>= 0.0 ns** |
 | Hold timing | the three `hold ws` values printed by Step 3 (nom/min/max TT) | **>= 0.0 ns** at all three (the config leaves ~0.25 ns of hold margin after global routing) |
 | Violations | `timing__setup_vio__count*` and `timing__hold_vio__count*` in `metrics.json` at the three TT corners | `0` (ss/ff corners may show violations: the SRAM `.lib` is TT-only, timing is graded at TT, and the flow checks TT only) |
-| DRC (Magic and KLayout) | the `drc` lines printed by Step 3 | KLayout `0`. Magic: about 15.96 million, all inside the four OpenRAM macros (last run: 15,963,402). A clearly different count means errors outside the macros: send the report |
+| DRC (Magic and KLayout) | the `drc` lines printed by Step 3, and Step 4 | KLayout `0`. Magic: millions of errors inside the four OpenRAM macros (last run: 15,963,402); the count may differ a little because Magic now reads the KLayout GDS. Step 4 must print `outside the 4 SRAM macros: 0` |
 | LVS | the `lvs` lines printed by Step 3 | `0` |
 | Antenna | the `antenna` lines printed by Step 3 | `0` violating nets |
 | XOR | the `xor` lines printed by Step 3 | `0` |
@@ -210,7 +257,7 @@ zip -r handoff_results.zip \
   $R/final/metrics.csv \
   full_run.log \
   sim/out/gls/p6.log sim/out/gls/p6.out sim/out/gls/check.log \
-  sim/out/gls/metrics_summary.txt
+  sim/out/gls/metrics_summary.txt sim/out/gls/magic_drc_outside.txt
 ```
 
 Also add the summary reports. They sit in the step folders, so list them first and add what exists:
@@ -232,6 +279,7 @@ zip -r handoff_results.zip \
 | DRC, LVS, antenna, XOR reports | Evidence that each check is clean |
 | `sim/out/gls/p6.log`, `p6.out`, `check.log` | Gate-level proof: 6 of 6 and the p6 cycle count |
 | Terminal output of the Step 3 script | The exact summary line for the design document |
+| `sim/out/gls/magic_drc_outside.txt` (Step 4) | Evidence for the Magic DRC waiver in `docs/design.md` |
 | `full_run.log` | Needed to diagnose any failure |
 
-Also copy the terminal output of the Step 3 script into your reply, in case the zip is lost.
+Also copy the terminal output of the Step 3 and Step 4 scripts into your reply, in case the zip is lost.
