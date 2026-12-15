@@ -86,3 +86,8 @@ desktop.ini
 # --- Always keep submitted final/ artifacts un-ignored ---
 !/final/
 !/final/**
+
+# --- Local-only: received run results, final packaging, binding rule copies ---
+/results/
+/results_final/
+/strict_rules/
