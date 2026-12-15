@@ -1,15 +1,18 @@
 #!/bin/sh
 # Full regression, run from anywhere:  sh sim/run_all.sh
 #   FULL=1      also test every image size 16..64 at the top level (slower)
+#   STRESS=1    also run the hardening tests of tb/gen_tests.py --stress (about 2 hours)
 #   SRAM=stub   use tb/models/sky130_sram_stub.v even if the PDK is installed
 #   PDK=<dir>   sky130A directory (default: the ciel installation)
 #   JOBS=<n>    top-level tests simulated in parallel (default: all cores)
+#   FILES=rtl/files_overlapped.f   test the overlapped-jobs version (output in sim/out_overlapped/)
 # Icarus simulates the full chip slowly (a few hundred cycles per second), so
 # the large top-level tests take many minutes.
 # Everything is written under sim/out/; tests/ is not modified.
 set -eu
 cd "$(dirname "$0")/.."
-OUT=sim/out
+FILES=${FILES:-rtl/files.f}       # rtl/files_overlapped.f: overlapped-jobs version (bonus)
+case "$FILES" in *overlapped*) DEFS=-DOVERLAPPED; OUT=${OUT:-sim/out_overlapped} ;; *) DEFS=; OUT=${OUT:-sim/out} ;; esac
 mkdir -p "$OUT"
 
 fail() { echo "FAILED: $*"; exit 1; }
@@ -33,18 +36,19 @@ else
     echo "SRAM models: behavioural stub (NOT the PDK macros)"
 fi
 
-# rtl/files.f is the single source list
-RTL=$(tr -d '\r' < rtl/files.f)
+# the file list is the single source list
+RTL=$(tr -d '\r' < "$FILES")
+echo "file list: $FILES"
 
 # ---- the file list compiles as the kit uses it: no -I, no extra options ----
-iverilog -g2005 -tnull -s conv_accel -c rtl/files.f $MODELS || fail "file list compile"
+iverilog -g2005 -tnull -s conv_accel -c "$FILES" $MODELS || fail "file list compile"
 echo "file list compile OK"
 
 # ---- unit testbenches ----
 run() {
     name=$1; verdict=$2; shift 2
     rm -f "$OUT/$name" "$OUT/$name.log"
-    iverilog -g2005 -Wall -Wno-timescale -I rtl -o "$OUT/$name" "$@" || fail "$name (compile)"
+    iverilog -g2005 -Wall -Wno-timescale $DEFS -I rtl -o "$OUT/$name" "$@" || fail "$name (compile)"
     vvp -n "$OUT/$name" > "$OUT/$name.log" || fail "$name (simulation)"
     grep -E "^$verdict (PASS|FAIL|WATCHDOG)" "$OUT/$name.log" || true
     if ! grep -q "^$verdict PASS" "$OUT/$name.log" || grep -qE "ERROR|FAIL|TIMEOUT" "$OUT/$name.log"; then
@@ -61,7 +65,7 @@ run tb_mem       TB_MEM       tb/tb_mem.v rtl/in_unpack.v rtl/kern_mem.v rtl/img
 run tb_protocol  TB_PROTOCOL  -s tb_protocol tb/tb_protocol.v $RTL $MODELS
 
 # ---- control / output-overlap unit and system tests (tb/ctrl) ----
-SRAM=${SRAM:-pdk} PDK="$PDK" sh tb/ctrl/run.sh || fail "tb/ctrl/run.sh"
+SRAM=${SRAM:-pdk} PDK="$PDK" FILES="$FILES" OUT="$OUT" sh tb/ctrl/run.sh || fail "tb/ctrl/run.sh"
 
 # ---- course testbench: public tests, own tests, generated corner tests ----
 REG=$OUT/regress
@@ -77,10 +81,10 @@ for f in tests/mine/*.in; do
     cp "$f" "$REG/mine_$b.in"
     cp "tests/mine/$b.exp" "$REG/mine_$b.exp"
 done
-python3 tb/gen_tests.py "$REG" ${FULL:+--full} > /dev/null || fail "test generation"
+python3 tb/gen_tests.py "$REG" ${FULL:+--full} ${STRESS:+--stress} > /dev/null || fail "test generation"
 
 iverilog -g2005 -Wall -Wno-timescale \
-    -s tb_conv_accel -o "$OUT/tb_conv_accel" -c rtl/files.f tb/tb_conv_accel.v $MODELS \
+    -s tb_conv_accel -o "$OUT/tb_conv_accel" -c "$FILES" tb/tb_conv_accel.v $MODELS \
     || fail "tb_conv_accel (compile)"
 JOBS=${JOBS:-$(nproc)}
 echo "running $(ls "$REG"/*.in | wc -l) top-level tests, $JOBS at a time"
@@ -95,4 +99,4 @@ fi
 python3 scripts/check.py "$REG" > "$OUT/check.log" || { grep -E "FAIL|interface" "$OUT/check.log" | head -20; fail "output check (see $OUT/check.log)"; }
 grep -E "^$REG/p[1-6] job|tests passed" "$OUT/check.log"
 
-echo "ALL BASELINE TESTS PASSED"
+echo "ALL TESTS PASSED ($FILES)"

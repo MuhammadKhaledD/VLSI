@@ -2,7 +2,8 @@
 # Control & output unit + system tests (Member C):  sh tb/ctrl/run.sh
 set -eu
 cd "$(dirname "$0")/../.."
-OUT=sim/out
+FILES=${FILES:-rtl/files.f}       # rtl/files_overlapped.f: overlapped-jobs version (bonus)
+case "$FILES" in *overlapped*) DEFS=-DOVERLAPPED; OUT=${OUT:-sim/out_overlapped} ;; *) DEFS=; OUT=${OUT:-sim/out} ;; esac
 mkdir -p "$OUT"
 
 PDK=${PDK:-$(ls -d "$HOME"/.ciel/ciel/sky130/versions/*/sky130A 2>/dev/null | head -1)}
@@ -21,12 +22,14 @@ else
     echo "SRAM models: behavioural stub"
 fi
 
-RTL=$(tr -d '\r' < rtl/files.f)
+RTL=$(tr -d '\r' < "$FILES")
+CTRL_JOB=$(echo "$RTL" | grep '/ctrl_job')
+OUT_BUF=$(echo "$RTL" | grep '/out_buf')
 
 run() {
     name=$1; verdict=$2; shift 2
     rm -f "$OUT/$name" "$OUT/$name.log"
-    iverilog -g2005 -Wall -Wno-timescale -I rtl -o "$OUT/$name" "$@"
+    iverilog -g2005 -Wall -Wno-timescale $DEFS -I rtl -o "$OUT/$name" "$@"
     vvp -n "$OUT/$name" > "$OUT/$name.log"
     grep -E "^$verdict (PASS|FAIL|WATCHDOG)" "$OUT/$name.log" || true
     if ! grep -q "^$verdict PASS" "$OUT/$name.log" || grep -qE "ERROR|FAIL|TIMEOUT" "$OUT/$name.log"; then
@@ -36,5 +39,5 @@ run() {
     fi
 }
 
-run tb_ctrl_unit TB_CTRL_UNIT tb/ctrl/tb_ctrl_unit.v rtl/ctrl_job.v rtl/out_buf.v rtl/out_pack.v $MODELS
+run tb_ctrl_unit TB_CTRL_UNIT tb/ctrl/tb_ctrl_unit.v $CTRL_JOB $OUT_BUF rtl/out_pack.v $MODELS
 run tb_ctrl_sys  TB_CTRL_SYS  -s tb_ctrl_sys tb/ctrl/tb_ctrl_sys.v $RTL $MODELS

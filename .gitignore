@@ -15,6 +15,7 @@
 *.out
 a.out
 sim/out/
+sim/out_overlapped/
 sim/build/
 build/
 obj_dir/
@@ -86,8 +87,12 @@ desktop.ini
 # --- Always keep submitted final/ artifacts un-ignored ---
 !/final/
 !/final/**
+!/final_overlapped/
+!/final_overlapped/**
 
 # --- Local-only: received run results, final packaging, binding rule copies ---
 /results/
 /results_final/
+/results_final_overlapped/
+/results_final_bonus/
 /strict_rules/

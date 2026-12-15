@@ -7,3 +7,5 @@ rtl/files.f text eol=lf
 # of final/ comes from the submitted run), never line-ending converted.
 final/** -text
 TA_submission/final/** -text
+final_overlapped/** -text
+TA_submission/final_overlapped/** -text
