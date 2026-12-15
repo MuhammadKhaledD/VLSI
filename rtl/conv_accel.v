@@ -34,7 +34,8 @@ module conv_accel (
     wire [6:0] o_calc;
     wire [5:0] o_next;
 
-    assign accept = start & ctrl_ready;
+    wire       pack_pend;                    // a job waits for the output side (overlap)
+    assign accept = start & ready;
     assign o_calc = cfg_image_size - {2'b00, cfg_kernel_size} + 7'd1;
     assign o_next = o_calc[5:0];
 
@@ -60,7 +61,46 @@ module conv_accel (
         end
     end
 
-    assign ready = ctrl_ready;
+    // Overlapped jobs: the controller raises ready as soon as the compute side is
+    // free (the previous job's last band may still be streaming out).  At most
+    // one job waits for out_pack, so ready is also held low while one does.
+    // Both terms are flip-flops: no combinational path from rst_n to ready.
+    assign ready = ctrl_ready & ~pack_pend;
+
+    // -------------------------------------------------------------------------
+    // Output-side job queue (overlapped jobs)
+    //   out_pack counts the output words of one job (O*O pixels).  A job that is
+    //   accepted while out_pack still sends the previous job's words keeps its O
+    //   in o_pend and starts out_pack in the cycle of the previous pack_done.
+    //   Its pixels cannot arrive earlier: out_pack takes no beat while idle
+    //   (rem = 0), and out_buf streams the bands in job order.
+    // -------------------------------------------------------------------------
+    wire       opack_done;
+    reg        pack_busy;                    // out_pack owns a job (start .. pack_done)
+    reg        pack_pend_r;
+    reg  [5:0] o_pend;
+    wire       pack_free  = ~pack_busy | opack_done;
+    wire       pack_now   = accept & pack_free;              // start out_pack at once
+    wire       pack_queue = accept & ~pack_free;             // previous job still packing
+    wire       pack_deq   = pack_pend_r & pack_free;         // queued job starts now
+    wire       pack_start = pack_now | pack_deq;
+    wire [5:0] pack_o     = pack_deq ? o_pend : o_next;
+    assign pack_pend = pack_pend_r;
+
+    always @(`ACCEL_RST_SENS) begin
+        if (!rst_n) begin
+            pack_busy   <= 1'b0;
+            pack_pend_r <= 1'b0;
+        end else begin
+            if (pack_start)        pack_busy <= 1'b1;
+            else if (opack_done) pack_busy <= 1'b0;
+            if (pack_queue)        pack_pend_r <= 1'b1;
+            else if (pack_deq)     pack_pend_r <= 1'b0;
+        end
+    end
+    always @(posedge clk) begin
+        if (pack_queue) o_pend <= o_next;
+    end
 
     // -------------------------------------------------------------------------
     // Interconnect wires
@@ -121,7 +161,6 @@ module conv_accel (
     wire        obuf_pix_valid;
     wire        obuf_band_done;
     wire        opack_pix_ready;
-    wire        opack_done;
 
     wire        tile_start;
     wire [5:0]  tile_oy0;
@@ -274,8 +313,8 @@ module conv_accel (
    out_pack u_out_pack (
         .clk       (clk),
         .rst_n     (rst_n),
-        .job_start (accept),
-        .cfg_o     (o_next),
+        .job_start (pack_start),
+        .cfg_o     (pack_o),
         .pix_data  (obuf_pix_data),
         .pix_cnt   (obuf_pix_cnt),
         .pix_valid (obuf_pix_valid),

@@ -1,5 +1,5 @@
 // ============================================================================
-// ctrl_job.v  --  central job FSM, S5 + S6 (Verilog-2005)
+// ctrl_job.v  --  central job FSM, S5 + S6, overlapped jobs (Verilog-2005)
 //
 // S5 (compute during image load): each band ty starts as soon as the kernel
 //   is loaded and img_mem reports enough complete rows for all 8 columns of
@@ -11,8 +11,14 @@
 //   a band's last tile finishes (wr_done), if the previous band is still
 //   streaming out (out_busy) we wait in BWAIT; otherwise we pulse band_start in
 //   BSTART and immediately advance to the next band's tiles while the current
-//   band streams out.  After the last band's BSTART, WPACK waits for
-//   pack_done (latched via pack_done_q as a zero-slack guard) and pulses done.
+//   band streams out.
+//
+// Overlapped jobs (bonus): after the last band's BSTART the compute side is
+//   finished with the job, so the FSM returns to IDLE at once and raises ready
+//   while that band still streams out.  The next job loads its kernel and image
+//   and computes its first band into the other out_buf half meanwhile (BWAIT
+//   keeps the band order).  done no longer comes from this FSM: it is
+//   out_pack's pack_done, one pulse per job, in job order.
 //
 //   IDLE   : ready = 1.  accept (start & ready) -> WLOAD
 //   WLOAD  : wait band_ready (kern_loaded & rows_avail >= req) -> TSTART
@@ -22,9 +28,10 @@
 //              else if out_busy & !band_done -> BWAIT, else    -> BSTART
 //   BWAIT  : wait band_done (previous band finished streaming) -> BSTART
 //   BSTART : 1-cycle band_start pulse (out_buf reader)
-//              last band -> WPACK, else (next_band_ready ? TSTART : WLOAD)
-//   WPACK  : wait pack_done (last output word accepted): done  -> IDLE
-// ready is 1 only in IDLE (base design: no overlap) and 0 during reset.
+//              last band -> IDLE, else (next_band_ready ? TSTART : WLOAD)
+// ready is 1 in IDLE (also while the previous job's last band streams out)
+// and 0 during reset; the top level also holds it low while out_pack has a
+// queued job start (at most one job waits for the output side).
 // ============================================================================
 `ifndef ACCEL_DEFS_VH
 `include "accel_defs.vh"
@@ -57,13 +64,11 @@ module ctrl_job (
     localparam [2:0] S_TWAIT  = 3'd3;
     localparam [2:0] S_BSTART = 3'd4;
     localparam [2:0] S_BWAIT  = 3'd5;
-    localparam [2:0] S_WPACK  = 3'd6;
 
     reg [2:0] st;
     reg [3:0] ty, tx;                           // band and tile index (0..7)
     reg [3:0] rows_q;                           // rows of the current band
-    reg       out_busy;                         // out_buf is streaming a band
-    reg       pack_done_q;                      // latched pack_done guard
+    reg       out_busy;                         // out_buf is streaming a band (any job)
 
     wire [3:0] nt     = job_o[5:3] + {3'b000, (job_o[2:0] != 3'b000)}; // ceil(O/8), 1..8
     wire [7:0] o_rem  = {2'b00, job_o} - {1'b0, ty, 3'b000};          // rows left from this band
@@ -81,19 +86,18 @@ module ctrl_job (
     wire [6:0] next_req_rows  = (next_need_raw < job_n) ? next_need_raw : job_n;
     wire       next_band_ready = kern_loaded & (rows_avail >= next_req_rows);
 
-    wire pack_fin = pack_done | pack_done_q;
-
     // ready is a flip-flop: it is 1 exactly when the next state is IDLE, so the
     // input rst_n has no combinational path to the output.  It resets to 0 and
     // rises one cycle after reset release; it falls on the edge that accepts a job.
     (* keep *) reg ready_r;     // keep: this register is the isolation between rst_n and the ready port
-    wire next_idle = ((st == S_IDLE) & ~accept) | ((st == S_WPACK) & pack_fin);
+    wire last_band = (ty == nt - 4'd1);
+    wire next_idle = ((st == S_IDLE) & ~accept) | ((st == S_BSTART) & last_band);
     always @(`ACCEL_RST_SENS) begin
         if (!rst_n) ready_r <= 1'b0;
         else        ready_r <= next_idle;
     end
     assign ready      = ready_r;
-    assign done       = (st == S_WPACK) & pack_fin;
+    assign done       = pack_done;                // out_pack: last word of the oldest job
     assign tile_start = (st == S_TSTART);
     assign band_start = (st == S_BSTART);
     assign tile_oy0   = cur_oy0;
@@ -106,16 +110,12 @@ module ctrl_job (
             ty          <= 4'd0;
             tx          <= 4'd0;
             out_busy    <= 1'b0;
-            pack_done_q <= 1'b0;
         end else begin
-            // track out_buf reader occupancy and latch unexpected early pack_done
+            // track out_buf reader occupancy (kept across jobs)
             if (st == S_BSTART)
                 out_busy <= 1'b1;
             else if (band_done)
                 out_busy <= 1'b0;
-
-            if (pack_done && (st != S_WPACK))
-                pack_done_q <= 1'b1;
 
             case (st)
                 S_IDLE: begin
@@ -123,8 +123,6 @@ module ctrl_job (
                         st          <= S_WLOAD;
                         ty          <= 4'd0;
                         tx          <= 4'd0;
-                        out_busy    <= 1'b0;
-                        pack_done_q <= 1'b0;
                     end
                 end
                 S_WLOAD: begin
@@ -148,18 +146,12 @@ module ctrl_job (
                     if (band_done || !out_busy) st <= S_BSTART;
                 end
                 S_BSTART: begin
-                    if (ty == nt - 4'd1) begin
-                        st <= S_WPACK;
+                    if (last_band) begin
+                        st <= S_IDLE;
                     end else begin
                         ty <= ty + 4'd1;
                         tx <= 4'd0;
                         st <= next_band_ready ? S_TSTART : S_WLOAD;
-                    end
-                end
-                S_WPACK: begin
-                    if (pack_fin) begin
-                        st          <= S_IDLE;
-                        pack_done_q <= 1'b0;
                     end
                 end
                 default: st <= S_IDLE;

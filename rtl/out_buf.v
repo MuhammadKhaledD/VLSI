@@ -26,6 +26,9 @@
 //   macro port 1 (1-cycle latency) into a 2-entry queue; a new read is issued
 //   only if the queue cannot overflow.  band_done pulses the cycle after the
 //   last pixel was accepted by out_pack.
+//   o_cols is sampled at band_start (oc_q) for the row wrap: with overlapped
+//   jobs the top-level O register already holds the next job's O while the
+//   previous job's last band streams out.
 // ============================================================================
 `ifndef ACCEL_DEFS_VH
 `include "accel_defs.vh"
@@ -88,6 +91,8 @@ module out_buf (
     reg [8:0]  rem_pop;
     reg [2:0]  ro;
     reg [5:0]  rcol;
+    reg [`O_W-1:0] oc_q;          // O of the band being streamed (latched at band_start:
+                                  // with overlapped jobs the next job's O is sampled meanwhile)
     reg [7:0]  q0, q1;
     reg [1:0]  occ;
     reg        infl;
@@ -162,7 +167,7 @@ module out_buf (
                 infl <= issue;
                 if (issue) begin
                     rem_issue <= rem_issue - 9'd1;
-                    if (rcol == o_cols - 6'd1) begin
+                    if (rcol == oc_q - 6'd1) begin
                         rcol <= 6'd0;
                         ro   <= ro + 3'd1;
                     end else begin
@@ -175,6 +180,7 @@ module out_buf (
 
     // queue data and read byte select (no reset)
     always @(posedge clk) begin
+        if (band_start) oc_q <= o_cols;
         if (issue) sel_q <= ro[1:0];
         if (rd_act) begin
             if (pop) begin

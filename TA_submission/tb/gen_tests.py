@@ -64,6 +64,25 @@ def main():
     write("gen_stalls", [job(rng, 21, 5), job(rng, 18, 2), job(rng, 25, 7)],
           stall_in=(60, 40), stall_out=(70, 200), start_delay=20, seed=13)
 
+    # overlapped jobs (bonus): own random stream, so the tests above do not change.
+    #   mix  : large and small jobs alternate back to back, no stalls (a small job's
+    #          output waits for the large job's last band; single-band jobs O <= 8)
+    #   small: single-band jobs with a slow output side, so a second job waits for
+    #          out_pack (ready held low) and the jobs pile up behind the output
+    #   slowin: input stalls, every job ends while the next one still loads
+    ro = random.Random(4242)
+    write("gen_overlap_mix",
+          [job(ro, 64, 2), job(ro, 16, 16), job(ro, 17, 2), job(ro, 64, 3),
+           job(ro, 16, 15), job(ro, 20, 13), job(ro, 30, 3), job(ro, 16, 9),
+           job(ro, 16, 10), job(ro, 40, 16), job(ro, 16, 2)],
+          seed=21)
+    write("gen_overlap_small",
+          [job(ro, 16 + i % 4, 9 + i % 8) for i in range(12)],
+          stall_out=(70, 20), seed=22)
+    write("gen_overlap_slowin",
+          [job(ro, 24, 4), job(ro, 16, 16), job(ro, 33, 2), job(ro, 16, 12), job(ro, 19, 3)],
+          stall_in=(60, 12), stall_out=(20, 3), seed=23)
+
     if "--full" in sys.argv:
         for part in range(4):
             sizes = range(16 + part, 65, 4)

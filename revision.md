@@ -407,11 +407,37 @@ full-GDS Magic DRC evidence), `TA_submission/` (Table 2 layout + kit files, chec
 identical to the run, relative paths only, no forbidden config keys). Base batch total cycles (bonus reference, kit job
 sequence): p6 25,423, p4 4,302.
 
+## 6. Bonus: overlapped jobs (2026-12-15, branch `bonus-overlapped-jobs`)
+
+Rules (project.pdf, Bonus: Overlapped Jobs): 1 mark = public tests pass with jobs overlapping; 2 = every test;
+3 = full clean RTL-to-GDS flow with area, power and batch total cycles beside the base. Given only if the base passes
+all tests with a clean flow; the base is graded for correctness and PPA. The FAQ says nothing about the bonus.
+
+| ID | Hypothesis / change | Result | Verdict |
+|---|---|---|---|
+| B1 | `ctrl_job`: return to IDLE after the last band's BSTART (compute side done), `done` = `pack_done`; WPACK removed | prototype in `~/vlsi_runs/bonus_proto`; base-only testbenches fail on their single-job assumptions | kept |
+| B2 | `out_buf` read wrap used the live `cfg_o_r`, which the next job overwrites while the last band streams | latched as `oc_q` at `band_start` | kept (bug of B1 alone) |
+| B3 | `out_pack` counts one job at a time: a job accepted while it still packs needs its O kept | top-level one-entry queue (`pack_busy`, `pack_pend_r`, `o_pend`), `ready` low while a job is queued | kept |
+| B4 | `tb_protocol`, `tb_ctrl_sys` made overlap-aware (per-slot references, `ready` only after the newest job's input) | PASS (14 jobs; 6 jobs) | kept |
+| B5 | New tests `gen_overlap_mix/small/slowin` (own RNG, existing tests unchanged); batch TB counts overlapped accepts | 10/11, 11/12, 4/5 jobs overlap; base RTL passes them too (0 overlap) | kept |
+| B6 | Full regression (Icarus 12.0) | unit TBs PASS, 22/22 top-level tests PASS | pass |
+| B7 | Full flow `bonus_h` (same config) | clean: TT setup +1.078/+1.591/+0.641, hold +0.263/+0.325/+0.175 ns; DRC/LVS/XOR/antenna 0; Magic flow step 0, 0 outside macros | pass |
+| B8 | GLS of `bonus_h` `final/nl` | kit TB p1–p6 6/6, 0 X/Z; batch TB on the netlist: batch cycles = RTL | pass |
+
+Batch total cycles base → overlapped: p6 25,423 → 25,047 (−1.5 %), p4 4,302 → 4,120, mix 20,399 → 19,095,
+slowin 5,812 → 5,358, small 10,560 → 6,751 (−36 %). Area 1.6034 → 1.6068 mm², `power__total` 25.89 → 26.45 mW,
+period 12.096 → 11.922 ns. Details: `docs/design.md` section 9. Packaged: repo `final/` (this branch) and
+`results_final_bonus/` (git-ignored); `results_final/` keeps the base run.
+
 ## Resume Point
 
 - **2026-12-15 (second pass, autonomous) — base submission complete.** Submitted run `final_h` is clean (§5.5);
   committed on `audit/final-pass` and branched as `final-base-submission`. Next: bonus (overlapped jobs) on branch
   `bonus-overlapped-jobs` (prototype in `~/vlsi_runs/bonus_proto`, see §6).
+- **2026-12-15 — bonus complete** on branch `bonus-overlapped-jobs` (from `final-base-submission`, which stays
+  unchanged and is pushed): overlapped RTL, regression 22/22, clean full run `bonus_h`, GLS 6/6, §6 and design §9.
+  Hand-in: the graded base is `final-base-submission` (its `TA_submission/`); this branch's `TA_submission/` is the
+  overlapped version.
 
 Pass 1 (2026-12-07), kept for history:
 

@@ -1,7 +1,10 @@
 # conv_accel: design document
 
 CMPG307 convolution accelerator, sky130A, LibreLane 3.0.14, `CLOCK_PERIOD` = 13.0 ns.
-All signoff numbers come from the submitted run (`final/`, run tag `final_h`).
+All signoff numbers in sections 1–8 come from the base design's submitted run (run tag `final_h`, branch
+`final-base-submission`); the base design is the one graded for correctness and PPA. **This branch
+(`bonus-overlapped-jobs`) holds the overlapped-jobs version: its RTL, and `final/` from its own clean run `bonus_h`;
+section 9 sets it beside the base.**
 
 ## 1. Function and interface
 
@@ -108,14 +111,25 @@ K = 16 needs no special mode: each kernel row is simply a longer phase (L = 23 c
 
 ### 2.5 Controller
 
-`ctrl_job` accepts a job only in IDLE: `ready` is 1 only there (base design, no job overlap). For each band:
+This branch holds the **overlapped-jobs version** (bonus, §9). `ctrl_job` accepts a job in IDLE, and it returns to
+IDLE as soon as the last band of a job has been computed, while that band still streams out. For each band:
 
 1. **WLOAD:** wait for the kernel and the band's rows.
 2. **TSTART, TWAIT:** pulse `tile_start` for each tile and wait for its 16 drain beats.
 3. **BWAIT:** wait if the previous band is still streaming out.
 4. **BSTART:** pulse `band_start` for the `out_buf` reader.
 
-After the last band, WPACK waits for the last output word and pulses `done`.
+After the last band's BSTART the compute side has finished with the job, so the FSM goes straight back to IDLE and
+`ready` rises again: the next job loads its kernel and image and computes its first band into the other half of
+`out_buf` while the previous band streams out (BWAIT keeps the bands in job order). `done` is `out_pack`'s
+`pack_done`: one pulse per job, after its last word, in job order. The base design's WPACK state is gone.
+
+The top level keeps a one-entry queue for `out_pack`. A job accepted while `out_pack` still sends the previous
+job's words keeps its O (`o_pend`) and starts `out_pack` in the cycle of the previous `pack_done`; its pixels cannot
+arrive earlier because `out_buf` streams the bands in job order. While one job waits there, `ready` is held low, so
+at most two jobs are in flight (one streaming out, one computing). `out_buf` latches O at `band_start` (`oc_q`),
+because the top-level O register already holds the next job's O while the previous band streams out. `rescale` and
+`tile_feeder` need no change: the last band's tiles have all been rescaled and written before BSTART.
 
 ## 3. Optimisations kept in the submitted version
 
@@ -202,8 +216,8 @@ after which cross-block optimisation leaves **4,078 flip-flops** (749 `dfrtp`, 1
 
 | Block | Flip-flops | What they store |
 |---|---|---|
-| `conv_accel` (top) | 31 | latched job configuration: N 7, K 5, M 8, s 5, O 6 bits |
-| `ctrl_job` | 22 | FSM state, band/tile position (ty, tx), rows needed, output-busy and done flags, `ready` |
+| `conv_accel` (top) | 39 | latched job configuration: N 7, K 5, M 8, s 5, O 6 bits; `out_pack` job queue: busy, pending, pending O (6) |
+| `ctrl_job` | 21 | FSM state, band/tile position (ty, tx), rows needed, output-busy flag, `ready` |
 | `in_unpack` | 28 | stream phase (kernel/image), remaining-word counter, block sizes |
 | `kern_mem` | 12 | write address, `loaded`, read valid, byte select |
 | `img_mem` | 352 | 8 × 32-bit read-capture registers and their valids; the held third write (data, address, mask); write position and rows-loaded counters; read-grant registers |
@@ -211,9 +225,9 @@ after which cross-block optimisation leaves **4,078 flip-flops** (749 `dfrtp`, 1
 | `sys_array` (control) | 6 | drain sequencer |
 | `pe` × 64 | 43 each, **2,752** | weight pipeline (8 bits + valid + clear), pixel pipeline (8 bits + valid), 24-bit accumulator |
 | `rescale` | 305 | 3 pipeline stages × 4 lanes (32-bit products, 33-bit sums, 8-bit pixels), shift and valid bits |
-| `out_buf` | 64 | drain-beat counter, tile origin, ping-pong bank bits, read-out counters, 2-entry pixel queue |
+| `out_buf` | 70 | drain-beat counter, tile origin, ping-pong bank bits, read-out counters, O of the streaming band, 2-entry pixel queue |
 | `out_pack` | 75 | 32-bit output word, 24-bit residual, word counter and flags |
-| **Total (hierarchical)** | **4,164** | 4,078 after flattening |
+| **Total (hierarchical)** | **4,177** | 4,078 after flattening |
 
 ## 5. PPA
 
@@ -354,7 +368,71 @@ Every check runs: Magic and KLayout DRC, LVS, antenna, XOR. The following are wa
 
 ## 9. Bonus (overlapped jobs)
 
-The RTL described here is the base design: `ready` is high only in IDLE, so jobs do not overlap. Base-design batch
-total cycles (first acceptance to last `done`, measured with the kit testbench's job sequence): p6 (N = 64, K = 3,
-then K = 16) **25,423 cycles**; p4 (three jobs) 4,302 cycles. The overlapped version is a second version of the RTL,
-documented beside these numbers in its own copy of this document (branch `bonus-overlapped-jobs`).
+**What overlaps.** The base design accepts a job only after the previous job's `done`. The overlapped version
+(section 2.5) raises `ready` as soon as the compute side has finished a job, that is right after the `band_start` of
+its last band. The next job's kernel and image then load and its first band computes while the previous job's last
+band (up to 8 output rows) still streams out through `out_pack`. Each job keeps its own configuration (N, K, M, s are
+latched at acceptance; O for the output side is latched again in `out_buf` at `band_start` and in the `out_pack` job
+queue); outputs leave in job order, and `done` pulses once per job, after its last word. At most two jobs are in
+flight; while a second job waits for `out_pack`, `ready` stays low.
+
+**RTL change** (against the base): `rtl/ctrl_job.v` (WPACK state removed, `done` = `pack_done`, IDLE after the last
+BSTART), `rtl/conv_accel.v` (one-entry `out_pack` job queue, `ready` = controller ready and no queued job),
+`rtl/out_buf.v` (O latched at `band_start`). Flip-flops +13 (section 4); no new memory.
+
+**Verification** (Icarus 12.0, `/usr/bin/iverilog`):
+- full regression `sim/run_all.sh`: all unit testbenches and **all 22 top-level tests pass** (public p1–p6, `tests/mine`,
+  the generated corner, stall and all-K tests, and three new overlap tests from `tb/gen_tests.py`:
+  `gen_overlap_mix` (large and small jobs alternating, no stalls), `gen_overlap_small` (12 single-band jobs behind a
+  slow output side, so jobs queue for `out_pack`) and `gen_overlap_slowin` (input stalls));
+- `tb/tb_protocol.v` and `tb/ctrl/tb_ctrl_sys.v` were made overlap-aware: they check that `ready` never rises before the
+  newest job's input is complete, that no more than two jobs are in flight, and that outputs and `done` belong to the
+  oldest job;
+- `tb/tb_conv_accel_batch.v` (a copy of the kit testbench that also prints the batch total cycles and the number of
+  jobs accepted before the previous job's `done`) confirms the overlap: 1 of 2 jobs in p6, 2 of 3 in p4, 10 of 11,
+  11 of 12 and 4 of 5 in the overlap tests;
+- **gate-level simulation of the bonus `final/nl`**: public tests p1–p6 6/6 pass, 0 X/Z, 0 interface errors, with the
+  kit testbench; the batch testbench on the same netlist passes p4, p6 and the three overlap tests (0 X/Z, same
+overlap counts) with batch cycles equal to RTL, cycle for cycle.
+
+**Batch total cycles** (first acceptance to last `done`, same test files and stalls for both versions):
+
+| Test | Jobs | Base | Overlapped | Change |
+|---|---|---|---|---|
+| p6 (reference workload: N = 64, K = 3 then K = 16) | 2 | 25,423 | **25,047** | −1.5 % |
+| p4 | 3 | 4,302 | **4,120** | −4.2 % |
+| `gen_overlap_mix` | 11 | 20,399 | **19,095** | −6.4 % |
+| `gen_overlap_slowin` | 5 | 5,812 | **5,358** | −7.8 % |
+| `gen_overlap_small` | 12 | 10,560 | **6,751** | −36.1 % |
+
+The gain per job boundary is the streaming time of the previous job's last band (up to 8 × O pixels). It is small
+for p6, where the long K = 16 job dominates, and large for many short jobs behind a slow output side. Per-job
+latency (acceptance to `done`) is unchanged: 4,646 + 20,776 cycles in p6.
+
+**Physical design** (full LibreLane 3.0.14 run `bonus_h`, same `config/config.json`, `CLOCK_PERIOD` 13.0 ns; its
+`final/` is the `final/` of this branch):
+
+| Metric | Base (`final_h`) | Overlapped (`bonus_h`) | Change |
+|---|---|---|---|
+| TT setup ws nom / min / max | +0.904 / +1.478 / +0.516 ns | **+1.078 / +1.591 / +0.641 ns** | |
+| TT hold ws nom / min / max | +0.315 / +0.410 / +0.228 ns | **+0.263 / +0.325 / +0.175 ns** | |
+| Achieved period | 12.096 ns | **11.922 ns** | −1.4 % |
+| Total area (stdcell + macros 950,502 µm²) | 1.6034 mm² (652,852) | **1.6068 mm²** (656,302) | +0.2 % |
+| Flip-flops after flattening | 4,078 | **4,090** | +12 |
+| `power__total` | 25.89 mW | **26.45 mW** | +2.2 % |
+| p6 batch total cycles | 25,423 | **25,047** | −1.5 % |
+| p6 batch time (cycles × achieved period) | 0.3075 ms | **0.2986 ms** | −2.9 % |
+| p6 batch energy (`power__total` × time) | 7.96 µJ | **7.90 µJ** | −0.8 % |
+| Gate-level sim p1–p6 | 6/6, 0 X/Z | **6/6, 0 X/Z** | |
+| LVS / KLayout DRC / XOR | 0 / 0 / 0 | **0 / 0 / 0** | |
+| Magic DRC, flow step (macros as abstract views) / outside the macros | 0 / 0 | **0 / 0** | |
+| Antenna nets / pins, routing DRC | 0 / 0, 0 | **0 / 0, 0** | |
+| Max slew / cap / fanout warnings (nom_tt pins) | 1,973 / 48 / 312 | 1,863 / 51 / 318 | |
+| Flow end status | Flow complete | **Flow complete** (warnings only, as section 6) | |
+
+The macros and their placement are the same as in the base run, so the full-GDS Magic DRC evidence of section 6.1
+(all 15,963,402 boxes inside the SRAM macros) applies to the bonus layout too; the flow's Magic DRC step (abstract
+macro views) reports 0. The power difference is within run-to-run placement noise plus the 13 extra flip-flops and
+the queue logic. The setup slack is 0.17 ns better through placement variation, not through the RTL change: the
+worst path moved from the `img_mem` arbitration register to the latched image size in `tile_feeder` (`n_q`) →
+`u_bank1` address, both macro-address paths unchanged by the bonus.
