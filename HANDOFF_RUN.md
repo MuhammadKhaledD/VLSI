@@ -19,7 +19,7 @@ git checkout main
 git pull --ff-only origin main
 git log -n 4 --oneline                  # must list "Wrap-up: ..." and "Audit pass: ..." at the top (or their merge commit above them)
 grep -E '"(CLOCK_PERIOD|MAX_TRANSITION_CONSTRAINT|GRT_ALLOW_CONGESTION|RUN_POST_GRT_RESIZER_TIMING|GRT_RESIZER_HOLD_SLACK_MARGIN|PRIMARY_GDSII_STREAMOUT_TOOL)"' \
-  config/config.json                    # must show 13.0, 0.8, true, true, 0.25, "klayout"
+  config/config.json                    # must show 13.0, 0.8, true, true, 0.75, "klayout"
 ```
 
 If WSL git cannot reach GitHub (no credentials, fetch hangs), pull with **Windows git** on the same
@@ -219,7 +219,7 @@ Any box outside the macros is a real error in our layout: send the printed rules
 |---|---|---|
 | Flow | `tail -3 full_run.log`, then `ls config/runs/full/final/` | The flow ran to its last step and `final/` exists with `gds/`, `nl/`, `lef/`, `def/`, `metrics.json`. The only deferred error allowed is the Magic DRC count inside the SRAM macros (DRC row); no setup or hold error |
 | Setup timing | `setup ws` printed by Step 3 (TT corner) | **>= 0.0 ns** |
-| Hold timing | the three `hold ws` values printed by Step 3 (nom/min/max TT) | **>= 0.0 ns** at all three (the config leaves ~0.25 ns of hold margin after global routing) |
+| Hold timing | the three `hold ws` values printed by Step 3 (nom/min/max TT) | **>= 0.0 ns** at all three (the config leaves 0.75 ns of hold margin after global routing; submitted run: +0.315 / +0.410 / +0.228) |
 | Violations | `timing__setup_vio__count*` and `timing__hold_vio__count*` in `metrics.json` at the three TT corners | `0` (ss/ff corners may show violations: the SRAM `.lib` is TT-only, timing is graded at TT, and the flow checks TT only) |
 | DRC (Magic and KLayout) | the `drc` lines printed by Step 3, and Step 4 | KLayout `0`. Magic: millions of errors inside the four OpenRAM macros (last run: 15,963,402); the count may differ a little because Magic now reads the KLayout GDS. Step 4 must print `outside the 4 SRAM macros: 0` |
 | LVS | the `lvs` lines printed by Step 3 | `0` |

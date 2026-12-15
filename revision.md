@@ -281,7 +281,139 @@ per-row weight-pipeline flops).
 
 ---
 
+## 5. Second pass (2026-12-14): diagnosis of the teammate's full run (`results/`)
+
+Run under review: LibreLane 3.0.14, tag `full`, `origin/main` `6fb8745` (merge of `audit/final-pass`; no content diff vs
+`b8ff710`), `CLOCK_PERIOD` 13.0, no `-c` overrides. 12:53 → 14:24 (91 min). Files: `results/` (git-ignored; only TT STA
+reports, signoff reports, `final/{def,gds,lef,nl,metrics.*}`, `full_run.log`, GLS p6 + `check.log`).
+
+### 5.0 Phase 0 (repo and rules)
+
+- `.gitignore`: `/results/`, `/results_final/`, `/strict_rules/` added (local only, never committed).
+- Binding rules re-read in full: `strict_rules/project.pdf` (same file as `project.pdf`), `strict_rules/Project FAQ.docx`
+  (parsed from `word/document.xml`). New since pass 1 (FAQ): clean flow = DRC (Magic and KLayout), LVS, antenna, XOR, each
+  passing or **waived with written evidence**; max slew/cap are warnings but must be **listed and reduced where possible**;
+  no `PNR_SDC_FILE`/`SIGNOFF_SDC_FILE`, and `IO_DELAY_CONSTRAINT`, `CLOCK_UNCERTAINTY_CONSTRAINT`,
+  `CLOCK_TRANSITION_CONSTRAINT`, `TIME_DERATING_CONSTRAINT`, `OUTPUT_CAP_LOAD`, `SYNTH_DRIVING_CELL`,
+  `SYNTH_CLK_DRIVING_CELL` must not change (PPA 0 otherwise; `CLOCK_PERIOD` is free); `final/` submitted without `odb/`,
+  `mag/`, `mag_gds/`, `klayout_gds/`, GDS as `final/gds/conv_accel.gds.gz` (`gzip -n --best`), any other file > 100 MB
+  gzipped; grading Icarus = `/usr/bin/iverilog` 12.0 (not the nix-shell 13); public tests stay in `tests/public/`.
+  Checked: `config/config.json` sets none of the forbidden keys.
+
+### 5.1 Results of the run
+
+| Metric | Value | Status |
+|---|---|---|
+| Flow | 76 steps; ends `ERROR`: deferred **Magic DRC 15,963,402** and **hold violations at nom/min/max_tt** | not clean |
+| GLS (teammate) | 6/6 PASS, p6 4,646 + 20,776 = **25,422** (= RTL), 0 interface errors | PASS |
+| Setup TT | ws **+1.445** (r2r +1.445); min_tt +1.921, max_tt +1.141 → graded period **11.555 ns** | PASS |
+| Hold TT | nom **−0.243** (16 paths), min −0.097 (13), max −0.398 (33); r2r +0.156 / +0.185 / +0.143 | **FAIL** |
+| Area | 1.5500 mm² = stdcell 599,504 + macros 950,502 µm² | vs B0 −1.3 % |
+| Power (`power__total`) | **25.63 mW** (nom_tt `power.rpt`: 23.69 mW; macro 54.8 %, clock 24.6 %, seq 18.1 %) | vs B0 −6.7 % |
+| Time / Energy | 25,422 × 11.555 = **0.2938 ms** / **7.53 µJ** | vs B0 −8.4 % / −14.5 % |
+| LVS / antenna / XOR / KLayout DRC | 0 / 0 nets 0 pins / 0 / 0 | PASS |
+| Magic DRC | 15,963,402, **0 outside the 4 SRAM macros** (`magic_drc_outside.txt`) | waiver (decided 12-07) |
+| TT DRV (nom_tt, pins) | **3,564 max-slew**, 193 max-cap (P-FINAL at post-GRT: 261 slew, 5 cap) | warnings, must be reduced |
+
+### 5.2 Root causes (verified in the reports)
+
+**D1. TT hold: input-port paths, caused by clock-root latency that only appears after detailed routing.** All 16 nom_tt
+violators are `[hold in-reg]`: `cfg_scale[*]`/`cfg_shift[*]` → job-config flops (`_85703_`..`_85715_`) and
+`in_data[0,21,29]` → `u_kern_mem.u_sram/din0`. Data path ≈ 0.28 ns (input buffer, mux, buffer) after the SDC input delay
+of 2.6 ns (20 % of 13 ns, same for min and max), so hold needs a register clock latency below ≈ 2.6 ns. Register latency
+at signoff is **2.90 ns**:
+- `clk` port net: 0.603 ns (0.181 pF, slew **0.819 ns**, itself a max-slew violation). The `clk` pin is at the die's
+  top-left corner (0.3, 1292.3 µm); the tree root `clkbuf_0_clk` is at (719, 778), ≈ 1,235 µm of unbuffered root wire,
+  plus an antenna diode (`ANTENNA_795`) on it. `CTS_CLK_MAX_WIRE_LENGTH` = 0 (default), so `repair_clock_nets` never
+  buffers it.
+- **CTS latency balancing**: `delaybuf_27_clk` + `delaybuf_28_clk` (0.56 ns) in front of the plain-register tree
+  (`clk_regs`), `delaybuf_26_clk` (0.14 ns) in front of the macro/ICG tree. Inserted because `CTS_DELAY_BUFFER_DERATE_PCT`
+  is unset (OpenROAD default 1.0 = full macro/register balancing).
+- Same path in P-FINAL post-GRT: `clk` net 0.118 pF / 0.359 ns, latency after `delaybuf_28` 0.785 ns (signoff 1.166 ns),
+  `cfg_scale[6]` hold slack **+0.459** → signoff **−0.243** (−0.70 ns). The post-GRT hold repair (margin 0.25) therefore
+  saw nothing to fix (it found 2 endpoints). Reg-to-reg hold is unaffected because both ends share the root.
+**D2. Worst setup path (+1.445), full cycle:** `u_tile_feeder.whead` (`_85616_`) → `arr_w_in = {8{whead ? wdata_q1 :
+  wdata_q0}}` (`mux2_4`, then a **serial chain of 10 synthesis buffers**, 3.0 ns, built by `SYNTH_ABC_BUFFERING` for
+  `MAX_FANOUT_CONSTRAINT` 8) → PE(7,0) multiplier → accumulator `_85011_`. Launch latency 2.64 ns (register tree with the
+  delay buffers), capture 2.32 ns (row-7 ICG tree): −0.33 ns of skew against the path.
+**D3. Second setup class (+1.504):** `u_tile_feeder.k_q[2]` (`_85635_`) → R3 read arbitration → `addr` of
+  `u_img_mem.u_bank1/0` (reg → macro). Third class: half-cycle macro reads (`dout` → `cap_r`) at **+3.19** (no longer
+  limiting); input-port setup +4.21; output ports not in the top 1,750.
+**D4. Slew/cap explosion after routing:** 3,564 slew pins (874 < 0.05 ns over, 630 > 0.5 ns over). Worst: the ICG enable
+  net `_73247_` → 8 × `u_icg/GATE` at **3.77 ns** (0.33 pF on a weak driver), then `drain_active` (≈1,600 loads,
+  `GRT-0281`), `fanout*` trees and macro `addr`/`din` pins. Causes: `RUN_POST_GRT_DESIGN_REPAIR` = false (step "Repair Design
+  (Post-Global Routing)" skipped), `DESIGN_REPAIR_MAX_WIRE_LENGTH` = 0 (no long-wire buffering on a 2000 × 1400 die with
+  35 % stdcell utilisation), and real RC after detailed routing.
+**D5. Magic DRC:** count identical to B0, all inside the macros (layer 33/42 "Unknown layer/datatype" on the OpenRAM GDS);
+  KLayout DRC 0. Covered by the waiver in `docs/design.md` (FAQ: a waiver with written evidence keeps the flow clean).
+**D6. Not graded, recorded:** ss setup −10.4 ns and ff r2r hold −0.039 ns (12 paths): the SRAM `.lib` is TT-only and the
+  spec grades TT only (`HOLD_VIOLATION_CORNERS` = `*tt*`).
+**D7. Power metric:** `power__total` (25.63 mW) ≠ nom_tt `power.rpt` (23.69 mW); to be traced in our own run (graded
+  value is the metric). 85 % internal power, macros 13.0 mW (clock-pin energy per edge, see 1.7).
+
+### 5.3 Plan (validated before any full run)
+
+| ID | Change | Fixes | Check |
+|---|---|---|---|
+| F1 | `CTS_DELAY_BUFFER_DERATE_PCT` 0 (no latency-balancing delay buffers) | D1 (−0.5…0.7 ns register latency), D2 (+~0.4 ns skew in favour), D3 | partial run to `OpenROAD.STAPostPNR` (real RCX) |
+| F2 | `CTS_CLK_MAX_WIRE_LENGTH` (buffer the pad → root wire) | D1 (estimate error, clk slew) | same |
+| F3 | `RUN_POST_GRT_DESIGN_REPAIR` true, `DESIGN_REPAIR_MAX_WIRE_LENGTH` / `GRT_DESIGN_REPAIR_MAX_WIRE_LENGTH` set | D4, signoff correlation | same |
+| F4 | `PL_RESIZER_DESIGN_OPTIMIZATIONS` → `RUN_POST_GPL_DESIGN_REPAIR` (deprecated alias, same value) | log warning | config load |
+| R5 | (optional, RTL) register the weight-queue head so `arr_w_in`/`arr_w_clr` leave a flop: pure retiming, 0 cycles changed | D2 | RTL regression, equivalence vs current RTL, GLS on partial netlist |
+| CP | `CLOCK_PERIOD` choice (team decision, see report) | energy | partial runs |
+
+**Decision (user, 12-14): `CLOCK_PERIOD` stays 13.0 ns.** Raising it would lower the graded energy (power is reported
+at `CLOCK_PERIOD`, Time uses the achieved period) without a faster or more efficient circuit: not done.
+
+### 5.4 Experiment log (second pass)
+
+Partial runs go to `OpenROAD.STAPostPNR` (detailed routing + RCX + multi-corner STA, i.e. signoff-accurate timing, no
+DRC/LVS), `-j 2`, `DRT_THREADS` 6 (7.6 GiB RAM in WSL; experiment configs only). Run folders: `config/runs` →
+`/home/eladl/vlsi_runs` (WSL disk; `/mnt/d` is 97 % full).
+
+| # | Date/time | Change | Post-GRT (STAMidPNR-3) | Signoff STA, TT (nom / min / max) | Stdcell / power | Verdict |
+|---|---|---|---|---|---|---|
+| P2-F | 12-14 17:12-18:19 (67 min) | `config/exp_f.json` = config + F1 `CTS_DELAY_BUFFER_DERATE_PCT` 0, F2 `CTS_CLK_MAX_WIRE_LENGTH` 400, F3 `RUN_POST_GRT_DESIGN_REPAIR` + `DESIGN_REPAIR_MAX_WIRE_LENGTH` / `GRT_DESIGN_REPAIR_MAX_WIRE_LENGTH` 800, F4 `RUN_POST_GPL_DESIGN_REPAIR` (alias rename) | setup +3.493 (3 classes within 0.012: macro reads, reg→macro arbitration, `whead`→PE); hold +0.254; input-port hold ≥ +0.66 (`rst_n`) | setup **+1.046** / +1.561 / +0.671 (full run: +1.445); hold **−0.074 / +0.035 / −0.179** (6 / 0 / 17 paths, all input→reg; r2r +0.036 / +0.056 / +0.049); slew pins 2,024 (3,564), cap 54 (193), fanout 326; route DRC 0 | 606,420 (+6.9k vs full run); nom_tt 23.88 mW, `power__total` 25.87 mW | **Partly kept.** F2 + F3: slew −43 %, cap −72 %, hold −0.17…−0.22 better. F1: **no effect** (29 delay buffers in both runs: they come from TritonCTS's latency balancer for the 8 PE-row ICG trees, CTS-0033, which `-delay_buffer_derate` does not control) → dropped. Setup worse by 0.4 ns |
+| A3 | 12-14 18:25 | Post-GRT vs signoff on the same paths (re-ran `STAMidPNR-3` with `STA_EXTRA_CORNER_TCL_FILE`; `grt::have_routes` = 1, so the estimate is global-route parasitics) | `in_valid`→`_87554_`: register latency 2.363, slack +0.453 | latency **2.934** (+0.571: root 1.225→1.512, tree below `clkbuf_regs_0` 1.138→1.422), slack −0.074; `_85656_`→`bank1/addr0`: data path 8.15 → **10.37 ns** (weak `buf_1`/`or4_2`/`a21boi` cells on long wires +0.3…0.6 ns each), slack +3.602 → +1.046 | – | **Root cause of D1/D2 after F2/F3:** global-route RC under-estimates long wires by ~25 % on clock and data nets alike, and placement is spread over the whole die (`PL_TARGET_DENSITY_PCT` 40, stdcell utilisation 35 %). Hold margins of 0.25 cannot absorb a ~0.53 ns (input) / ~0.22 ns (r2r) estimate error |
+| PW | 12-14 18:20 | Trace of `power__total` (D7) | – | `power__total` = **25.870 mW = `max_ff_n40C_1v95/power.rpt` total** (nom_tt 23.883, max_tt 24.059) | – | LibreLane 3.0.14 `MultiCornerSTA.run` merges the per-corner metric dicts in `STA_CORNERS` order (`openroad.py:809`); `corner.tcl:139-142` writes `power__*__total` **without** a corner suffix, so the last corner (`max_ff_n40C_1v95`, 1.95 V, −40 °C) wins. The graded power is therefore the ff-corner estimate. Not changed (reordering `STA_CORNERS` would only move the metric); stated in `docs/design.md` |
+| R5 | 12-14 18:30 | Decision on the optional RTL retiming of the weight-queue head | – | – | – | **Not done.** After F2/F3 the three post-GRT setup classes are within 0.012 ns of each other (macro reads, reg→macro arbitration, `whead`→PE), so registering `whead` alone cannot move the worst slack; the signoff loss is the GR-vs-RCX estimate error (A3), not the weight path |
+| P3-G | 12-14 18:40-22:42 (**killed**) | `config/exp_g.json` = exp_f − F1 + `PL_TARGET_DENSITY_PCT` 60, `GRT_RESIZER_HOLD_SLACK_MARGIN` 0.65, `PL_RESIZER_HOLD_SLACK_MARGIN` 0.4 | GRT: total wirelength **3.501 m (P2-F 3.485 m: no gain)**, **54 overflow edges** (P2-F 0) | – | – | **Rejected.** Denser placement does not shorten the wiring (it is dominated by the macro ↔ array nets) and creates congestion. Every incremental re-route inside the post-GRT repairs then runs the 50 congestion iterations: `ResizerTimingPostGRT` sat 2 h at 100 % CPU on one thread (4 h total vs 67 min for P2-F). Killed |
+| A4 | 12-14 22:50 | Hold slack histogram after global routing (P2-F state, `STAMidPNR-3` re-run with a `report_checks -path_delay min -format end -slack_max 1.0` hook), and full clock path of the worst signoff hold violator | endpoints with hold slack < 0.45: 2,120; < 0.55: 2,565; < 0.65: 2,970; < 0.85: 3,960 (of 4,117 below 1.0) | `cfg_scale[6]`→`_85709_` at max_tt: register clock latency **3.35 ns** = `clk` port + 2 wire buffers 0.60, latency-balancing `delaybuf_27/28` + wires 0.80, `clk_regs` tree 7 levels 1.95; data arrives at 2.60 (input delay) + 0.79 (already one `dlygate4sd3_1` hold buffer 0.50) | – | The ~0.8 ns of balancing delay is TritonCTS's ICG latency balancer, which LibreLane 3.0.14 exposes no switch for; removing it would also skew the register ↔ PE-row paths. Fixing the input paths with hold buffers is the standard remedy; the margin must cover the GR-vs-RCX error (input ≈ 0.53-0.60 ns, r2r ≈ 0.22 ns). A margin of 0.75 ns costs roughly 3,500 extra delay cells (~+2.5 % area) but leaves ≥ ~0.15 ns at signoff on the input paths. Per-endpoint margins and calibrated `LAYERS_RC` were considered and not used (no per-group margin in the flow; re-calibrating the layer RC is a larger, untested change) |
+| H | 12-14 22:48-23:57 (70 min) | **Final candidate, written into `config/config.json`** (no experiment file): F2 + F3 + F4 from P2-F, `DRT_THREADS` 6, `GRT_RESIZER_HOLD_SLACK_MARGIN` **0.75**; density 40 % | GRT 0 overflow, wirelength 3.485 m | setup **+0.904 / +1.478 / +0.516**; hold **+0.315 / +0.410 / +0.228** (r2r +0.493 / +0.528 / +0.471), 0 TT violations; route DRC 0 (iter 3), antenna 0; slew 1,973 (3,564), cap 48 (193), fanout 312 | 652,852 (+46.4k vs P2-F: 11,558 repair buffers vs 6,905); nom_tt 23.89 mW, `power__total` 25.89 mW | **Gate passed** → same run continued with `--from OpenROAD.IRDropReport`. Worst setup now `_85656_` (img arbitration) → `bank1` addr (+0.904); weight path `_85616_`→PE +1.266; worst hold `in_valid`→`_83481_` +0.315 |
+| H-S1 | 12-14 23:58-12-15 00:45 | Signoff continuation of `final_h` | – | XOR 0; Magic DRC wrote its complete report (**15,963,402**, = B0 and the teammate's run) after 36 min, then **WSL crashed** while saving the DRC view: Magic at 7.3 GB RSS + 1.9 GB swap, and the WSL swap file and the Windows pagefile filled **C: to 0 MB** | – | Machine limit, not a design issue (FAQ asks for 12 GB RAM + 8 GB swap; WSL here has 7.6 + 2). Changing `.wslconfig` was not allowed in autonomous mode. Resumed with `--from Magic.DRC` (same tag) after the WSL restart (C: back to 5 GB free), with a watchdog that stops Magic before C: < 1.2 GB or RAM+swap < 150 MB |
+| H-S2 | 12-15 00:47-01:22 | Second `--from Magic.DRC` (step 66) | – | Magic finished (report again **15,963,402**, complete, 0 outside the macros), but LibreLane's post-processing (`DRCObject.from_magic`: one Python object with four `Decimal`s per box) then sat at 7.3 GB RSS in disk-wait | – | Cannot finish on 7.6 GiB. Killed (our own process). The complete full-GDS report and log were copied to `~/vlsi_runs/evidence_fullgds_magic_drc/` (waiver evidence, packaged in `results_final/`) |
+| H-S3 | 12-15 01:23-02:20 | **`MAGIC_DRC_MAGLEFS`** = the PDK's `maglef` views of the two SRAM macros (added to `config/config.json`, `pdk_dir::` paths); `--from Magic.DRC` (step 67) to the end | – | Magic DRC **0** (macros as black boxes, everything we placed and routed checked; 1.8 GB, 26 min); KLayout DRC 0; LVS 0 (circuits match uniquely); XOR 0; illegal overlaps 0; antenna 0; **"Flow complete"** (warnings only: setup/hold at the ungraded ss corners, max slew/cap) | stdcell 652,852 µm² | **Kept = submitted run.** The waiver is now evidenced by both checks on the same GDS (full: 15,963,402 boxes, 0 outside; abstract: 0). Same practice as the Caravel precheck for SRAM macros |
+
+### 5.5 Submitted run `final_h`: signoff and comparison
+
+GLS of `final/nl/conv_accel.nl.v` with `/usr/bin/iverilog` 12.0 (`-DFUNCTIONAL -DUNIT_DELAY=#1`, PDK cell and SRAM
+models): **6/6 PASS**, p6 4,646 + 20,776 = **25,422** cycles (= RTL), **0 X/Z** words, 0 interface errors.
+
+| Metric | Baseline (`d7b2ff9`) | `results/` (first full run) | **Final (`final_h`)** |
+|---|---|---|---|
+| Clean flow | no (hold, Magic DRC error) | no (TT hold −0.243/−0.097/−0.398) | **yes ("Flow complete")** |
+| TT setup ws nom / min / max | +1.942 | +1.445 / +1.921 / +1.141 | **+0.904 / +1.478 / +0.516** |
+| TT hold ws nom / min / max | −0.034 / +0.023 / −0.097 | −0.243 / −0.097 / −0.398 | **+0.315 / +0.410 / +0.228** |
+| Period / p6 cycles / Time | 11.058 / 29,002 / 0.3207 ms | 11.555 / 25,422 / 0.2938 ms | **12.096 / 25,422 / 0.3075 ms** |
+| Area (stdcell) | 1.5707 mm² (620,197) | 1.5500 mm² (599,504) | **1.6034 mm² (652,852)** |
+| `power__total` / Energy | 27.48 mW / 8.81 µJ | 25.63 mW / 7.53 µJ | **25.89 mW / 7.96 µJ** |
+| LVS / KLayout DRC / XOR / antenna | 0 / 0 / 0 / 0 | 0 / 0 / 0 / 0 | **0 / 0 / 0 / 0** |
+| Magic DRC full GDS (outside macros) | 15,963,402 (0) | 15,963,402 (0) | **15,963,402 (0)**; flow step with maglefs **0** |
+| nom_tt slew / cap / fanout pins | 1,331 / 193 / 228 | 3,564 / 193 / 228 | **1,973 / 48 / 312** |
+
+Deliverables: `final/` (FAQ format: no `odb/ mag/ mag_gds/ klayout_gds/`, `gds/conv_accel.gds.gz` via `gzip -n --best`,
+no other file > 100 MB; byte-identical to the run), `results_final/` (git-ignored; same layout as `results/`, plus the
+full-GDS Magic DRC evidence), `TA_submission/` (Table 2 layout + kit files, checked: kit compile command OK, `final/`
+identical to the run, relative paths only, no forbidden config keys). Base batch total cycles (bonus reference, kit job
+sequence): p6 25,423, p4 4,302.
+
 ## Resume Point
+
+- **2026-12-15 (second pass, autonomous) — base submission complete.** Submitted run `final_h` is clean (§5.5);
+  committed on `audit/final-pass` and branched as `final-base-submission`. Next: bonus (overlapped jobs) on branch
+  `bonus-overlapped-jobs` (prototype in `~/vlsi_runs/bonus_proto`, see §6).
+
+Pass 1 (2026-12-07), kept for history:
 
 - **Branch:** `audit/final-pass` (from `d7b2ff9`), two commits: `5719609` `Audit pass: dual-port image reads, kernel port 0,
   final flow config`, then the wrap-up commit `Wrap-up: KLayout primary GDS, Magic DRC evidence step, design document`

@@ -3,3 +3,7 @@
 *.docx binary
 *.sh text eol=lf
 rtl/files.f text eol=lf
+# Submitted run views: stored and checked out byte-for-byte as the flow wrote them (FAQ: every file
+# of final/ comes from the submitted run), never line-ending converted.
+final/** -text
+TA_submission/final/** -text
