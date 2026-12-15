@@ -1,7 +1,16 @@
 # conv_accel: design document
 
 CMPG307 convolution accelerator, sky130A, LibreLane 3.0.14, `CLOCK_PERIOD` = 13.0 ns.
-All signoff numbers come from the submitted run (`final/`, run tag `final_h`).
+
+The repository holds two versions, both with top module `conv_accel` and the same ports:
+
+| Version | File list | LibreLane config | Run output | Run tag |
+|---|---|---|---|---|
+| **Base** (graded for correctness and PPA) | `rtl/files.f` | `config/config.json` | `final/` | `final_h` |
+| **Overlapped jobs** (bonus) | `rtl/files_overlapped.f` | `config/config_overlapped.json` | `final_overlapped/` | `ovl_h` |
+
+Sections 1–8 describe the base version, and their signoff numbers come from `final/`. Section 9 describes the
+overlapped version and sets its results beside the base's.
 
 ## 1. Function and interface
 
@@ -108,7 +117,8 @@ K = 16 needs no special mode: each kernel row is simply a longer phase (L = 23 c
 
 ### 2.5 Controller
 
-`ctrl_job` accepts a job only in IDLE: `ready` is 1 only there (base design, no job overlap). For each band:
+`ctrl_job` accepts a job only in IDLE: `ready` is 1 only there (base version; section 9 describes the overlapped
+version). For each band:
 
 1. **WLOAD:** wait for the kernel and the band's rows.
 2. **TSTART, TWAIT:** pulse `tile_start` for each tile and wait for its 16 drain beats.
@@ -229,7 +239,8 @@ Grading:
   partial run up to `STAMidPNR-3` (after global routing). The submitted run's signoff numbers are in 5.2.
 - **Same-step baseline numbers** come from P-B0: a partial run of `d7b2ff9` with the baseline run's two command-line
   overrides, on the same machine.
-- **Verification.** On the submitted files, the full RTL regression passes: 19 top-level tests and 8 unit testbenches.
+- **Verification.** On the submitted files, the full RTL regression passes: 8 unit testbenches and 32 top-level tests,
+  10 of them stress tests (section 9.1).
 
 | Metric | Baseline | P-FINAL | Change |
 |---|---|---|---|
@@ -354,7 +365,88 @@ Every check runs: Magic and KLayout DRC, LVS, antenna, XOR. The following are wa
 
 ## 9. Bonus (overlapped jobs)
 
-The RTL described here is the base design: `ready` is high only in IDLE, so jobs do not overlap. Base-design batch
-total cycles (first acceptance to last `done`, measured with the kit testbench's job sequence): p6 (N = 64, K = 3,
-then K = 16) **25,423 cycles**; p4 (three jobs) 4,302 cycles. The overlapped version is a second version of the RTL,
-documented beside these numbers in its own copy of this document (branch `bonus-overlapped-jobs`).
+**What overlaps.** The base version accepts a job only after the previous job's `done`. The overlapped version raises
+`ready` as soon as the compute side has finished a job, right after the `band_start` of its last band. The next job's
+kernel and image then load, and its first band computes, while the previous job's last band (up to 8 output rows)
+still streams out. Outputs leave in job order, and `done` pulses once per job, after its last word. At most two jobs
+are in flight: one streaming out, one loading or computing.
+
+**RTL.** Three files differ from the base; the other modules are shared. The module names are unchanged, so each file
+list compiles exactly one version and the same testbenches run on both.
+
+| Overlapped file | Replaces | Change |
+|---|---|---|
+| `rtl/ctrl_job_overlapped.v` | `rtl/ctrl_job.v` | The WPACK state is gone: after the last band's BSTART the FSM returns to IDLE. `done` is `out_pack`'s `pack_done`. BWAIT still keeps the bands in job order. |
+| `rtl/conv_accel_overlapped.v` | `rtl/conv_accel.v` | One-entry queue for `out_pack`: a job accepted while the previous job's words are still being sent keeps its O (`o_pend`) and starts `out_pack` in the cycle of the previous `pack_done`. `ready` stays low while a job waits there. |
+| `rtl/out_buf_overlapped.v` | `rtl/out_buf.v` | O is latched at `band_start` (`oc_q`), because the top-level O register already holds the next job's value while the last band streams out. |
+
+The pixels of the next job cannot reach `out_pack` early, because `out_buf` streams the bands in order. `rescale` and
+`tile_feeder` need no change: all tiles of the last band are rescaled and written before BSTART. The design adds 13
+flip-flops in the RTL (top +8, `ctrl_job` −1, `out_buf` +6; 4,090 against 4,078 after flattening) and no memory.
+
+**Verification** (Icarus 12.0; `FILES=rtl/files_overlapped.f sh sim/run_all.sh`, add `STRESS=1` for the stress tests):
+
+- All 8 unit testbenches and all 32 top-level tests pass on both versions: p1–p6, `tests/mine`, the corner, stall and
+  overlap tests, and the 10 stress tests of `tb/gen_tests.py --stress` (section 9.1).
+- `tb/tb_protocol.v` and `tb/ctrl/tb_ctrl_sys.v` check that no more than two jobs are in flight and that outputs and
+  `done` belong to the oldest job. For the base version they also check that `ready` stays low while a job runs.
+- `tb/tb_conv_accel_batch.v` (the kit testbench plus batch counters) confirms the overlap: 1 of 2 jobs in p6, 2 of 3 in
+  p4, and 10 of 11, 11 of 12 and 4 of 5 in the three overlap tests are accepted before the previous job's `done`.
+- Gate-level simulation of `final_overlapped/nl/conv_accel.nl.v` with the kit testbench: p1–p6 6/6, 0 X/Z.
+- The batch testbench on the same netlist passes p4, p6, the three overlap tests, `stress_o1`, `stress_sat_round`,
+  `stress_long_stall_b` and `stress_chain`: 0 X/Z, one `done` per job. For p4, p6 and the overlap tests the batch cycles
+  equal RTL. The base netlist passes the same tests, except `gen_overlap_mix`, which was run on it in RTL only.
+
+**Batch total cycles** (first acceptance to last `done`, same test files and stalls for both versions):
+
+| Test | Jobs | Base | Overlapped | Change |
+|---|---|---|---|---|
+| p6 (N = 64, K = 3 then K = 16) | 2 | 25,423 | **25,047** | −1.5 % |
+| p4 | 3 | 4,302 | **4,120** | −4.2 % |
+| `gen_overlap_mix` | 11 | 20,399 | **19,095** | −6.4 % |
+| `gen_overlap_slowin` | 5 | 5,812 | **5,358** | −7.8 % |
+| `gen_overlap_small` | 12 | 10,560 | **6,751** | −36.1 % |
+| `stress_chain` (gate level) | 10 | 106,579 | **106,265** | −0.3 % |
+| `stress_long_stall_b` (gate level) | 4 | 78,883 | **70,210** | −11.0 % |
+
+The gain per job boundary is the streaming time of the previous job's last band. It is small in p6, where the K = 16 job
+dominates, and large for many short jobs behind a slow output side.
+
+**Area, power and timing** (both full LibreLane 3.0.14 runs, `CLOCK_PERIOD` 13.0 ns; the two configs differ only in the
+three RTL file names):
+
+| Metric | Base (`final/`) | Overlapped (`final_overlapped/`) | Change |
+|---|---|---|---|
+| Total area | 1.6034 mm² | **1.6068 mm²** | +0.2 % |
+| – standard cells / macros | 652,852 / 950,502 µm² | 656,302 / 950,502 µm² | |
+| `power__total` | 25.89 mW | **26.45 mW** | +2.2 % |
+| p6 batch total cycles | 25,423 | **25,047** | −1.5 % |
+| Achieved period | 12.096 ns | **11.922 ns** | −1.4 % |
+| p6 batch time (cycles × achieved period) | 0.3075 ms | **0.2986 ms** | −2.9 % |
+| p6 batch energy (`power__total` × time) | 7.96 µJ | **7.90 µJ** | −0.8 % |
+| TT setup ws nom / min / max | +0.904 / +1.478 / +0.516 ns | +1.078 / +1.591 / +0.641 ns | |
+| TT hold ws nom / min / max | +0.315 / +0.410 / +0.228 ns | +0.263 / +0.325 / +0.175 ns | |
+| Flip-flops after flattening | 4,078 | 4,090 | +12 |
+| LVS / KLayout DRC / Magic DRC / XOR | 0 / 0 / 0 / 0 | 0 / 0 / 0 / 0 | |
+| Antenna nets / pins, routing DRC | 0 / 0, 0 | 0 / 0, 0 | |
+| Max slew / cap / fanout warnings (nom_tt pins) | 1,973 / 48 / 312 | 1,863 / 51 / 318 | |
+
+The batch cycles are the architectural gain. The shorter period and the area and power differences also include
+placement variation between the two runs: the worst path of the overlapped run is the latched image size in
+`tile_feeder` (`n_q`) → `u_img_mem.u_bank1` address, logic that the overlap does not change. Magic DRC runs with the
+SRAM macros as abstract views in both configs (section 6.1).
+
+### 9.1 Stress tests
+
+`python3 tb/gen_tests.py <dir> --stress` writes 10 tests with expected outputs from `model/gold.py`:
+
+| Test | What it covers |
+|---|---|
+| `stress_allk_k2_7`, `_k8_12`, `_k13_16` | every K from 2 to 16 with an odd and an even N, stalls on both sides |
+| `stress_o1` | 10 jobs with N = K = 16 (O = 1) and extreme M and s |
+| `stress_sat_round` | results that saturate at 255, and sums that land exactly on one half before rounding |
+| `stress_random_0`, `_1` | 10 random jobs each, with random input gaps and output stalls |
+| `stress_long_stall_a`, `_b` | output stalls of up to 900 cycles with heavy input gaps (up to 40 cycles)`_a` |
+| `stress_chain` | 10 back-to-back jobs alternating N = 64, K = 16 with O = 1 |
+
+K = 1 is outside the legal range (2..16), so it is not tested.

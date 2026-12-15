@@ -407,7 +407,52 @@ full-GDS Magic DRC evidence), `TA_submission/` (Table 2 layout + kit files, chec
 identical to the run, relative paths only, no forbidden config keys). Base batch total cycles (bonus reference, kit job
 sequence): p6 25,423, p4 4,302.
 
+## 6. Bonus: overlapped jobs (2026-12-15, branch `bonus-overlapped-jobs`)
+
+Rules (project.pdf, Bonus: Overlapped Jobs): 1 mark = public tests pass with jobs overlapping; 2 = every test;
+3 = full clean RTL-to-GDS flow with area, power and batch total cycles beside the base. Given only if the base passes
+all tests with a clean flow; the base is graded for correctness and PPA. The FAQ said nothing about the bonus at this point (see section 7).
+
+| ID | Hypothesis / change | Result | Verdict |
+|---|---|---|---|
+| B1 | `ctrl_job`: return to IDLE after the last band's BSTART (compute side done), `done` = `pack_done`; WPACK removed | prototype in `~/vlsi_runs/bonus_proto`; base-only testbenches fail on their single-job assumptions | kept |
+| B2 | `out_buf` read wrap used the live `cfg_o_r`, which the next job overwrites while the last band streams | latched as `oc_q` at `band_start` | kept (bug of B1 alone) |
+| B3 | `out_pack` counts one job at a time: a job accepted while it still packs needs its O kept | top-level one-entry queue (`pack_busy`, `pack_pend_r`, `o_pend`), `ready` low while a job is queued | kept |
+| B4 | `tb_protocol`, `tb_ctrl_sys` made overlap-aware (per-slot references, `ready` only after the newest job's input) | PASS (14 jobs; 6 jobs) | kept |
+| B5 | New tests `gen_overlap_mix/small/slowin` (own RNG, existing tests unchanged); batch TB counts overlapped accepts | 10/11, 11/12, 4/5 jobs overlap; base RTL passes them too (0 overlap) | kept |
+| B6 | Full regression (Icarus 12.0) | unit TBs PASS, 22/22 top-level tests PASS | pass |
+| B7 | Full flow `bonus_h` (same config) | clean: TT setup +1.078/+1.591/+0.641, hold +0.263/+0.325/+0.175 ns; DRC/LVS/XOR/antenna 0; Magic flow step 0, 0 outside macros | pass |
+| B8 | GLS of `bonus_h` `final/nl` | kit TB p1–p6 6/6, 0 X/Z; batch TB on the netlist: batch cycles = RTL | pass |
+
+Batch total cycles base → overlapped: p6 25,423 → 25,047 (−1.5 %), p4 4,302 → 4,120, mix 20,399 → 19,095,
+slowin 5,812 → 5,358, small 10,560 → 6,751 (−36 %). Area 1.6034 → 1.6068 mm², `power__total` 25.89 → 26.45 mW,
+period 12.096 → 11.922 ns. Details: `docs/design.md` section 9. Packaged: repo `final/` (this branch) and
+`results_final_bonus/` (git-ignored); `results_final/` keeps the base run.
+
+## 7. Unified submission on `main` (2026-12-15)
+
+**New FAQ entry** (added 15 Dec, the only change in the new `Project FAQ.docx`): the overlapped version lives in the same
+repository and branch as the base, with the suffix `_overlapped`: `rtl/files_overlapped.f`,
+`config/config_overlapped.json`, `final_overlapped/`. Both versions keep top module `conv_accel` and its ports. The
+testbench, tests, `config/lib/` and `docs/design.md` are shared. This replaces the separate-branch layout of section 6;
+the branches `final-base-submission` and `bonus-overlapped-jobs` stay as history.
+
+| ID | Change | Result |
+|---|---|---|
+| U1 | `rtl/{conv_accel,ctrl_job,out_buf}_overlapped.v` = the RTL of section 6 (header comments only differ); module names unchanged | both file lists compile with the kit command |
+| U2 | `config/config_overlapped.json` = `config/config.json` with the three file names changed | same constraints, `CLOCK_PERIOD` 13.0 |
+| U3 | `sim/run_all.sh` takes `FILES=` and `STRESS=1`; shared testbenches take `OVERLAPPED` and otherwise also check the base rule "`ready` low while a job runs" | both versions pass |
+| U4 | 10 stress tests (`tb/gen_tests.py --stress`, design.md 9.1) | 32/32 top-level tests and all unit testbenches on both versions |
+| U5 | Incident: the Windows drive that holds the WSL disk image filled up during the first `ovl_h`; the run and both regressions died | space freed, old partial runs deleted, work checked for damage, everything rerun from scratch |
+| U6 | Full flow `ovl_h` with `config/config_overlapped.json` | clean; netlist and DEF byte-identical to `bonus_h`, so the result is reproducible |
+| U7 | Gate-level simulation, batch testbench | overlapped netlist 9/9 (p4, p6, 3 overlap, 4 stress tests), base netlist 8/8; 0 X/Z, one `done` per job; `stress_chain` 106,579 → 106,265 cycles with 9 of 10 jobs overlapped |
+| U8 | `TA_submission/` rebuilt with both versions and tested from a copy in `/tmp/test_sub` with the README commands (RTL and gate level, p1–p6) | 6/6 in all four combinations, 0 X/Z, 0 interface errors; all files of both `final` folders match their runs |
+
 ## Resume Point
+
+- **2026-12-15 — unified submission on `main`** (section 7): base in `rtl/files.f`, `config/config.json`, `final/`
+  (run `final_h`); overlapped version in `rtl/files_overlapped.f`, `config/config_overlapped.json`, `final_overlapped/`
+  (run `ovl_h`). Hand in `TA_submission/`. Left for the team: the contribution table in `docs/design.md` section 8.
 
 - **2026-12-15 (second pass, autonomous) — base submission complete.** Submitted run `final_h` is clean (§5.5);
   committed on `audit/final-pass` and branched as `final-base-submission`. Next: bonus (overlapped jobs) on branch

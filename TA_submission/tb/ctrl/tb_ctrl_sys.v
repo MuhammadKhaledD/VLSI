@@ -9,6 +9,8 @@
 //      waits cleanly in S_BWAIT without corrupting out_buf.
 //   3. Zero-slack pack_done (O^2 % 4 == 0, e.g. O=16, O=24) with out_ready=1.
 //   4. Back-to-back odd/even band-count jobs and async reset during S_BWAIT.
+// Overlapped-jobs version: ready may rise before done, once the running job has
+// received all its input words (the next job may then be accepted).
 // ============================================================================
 `timescale 1ns/1ps
 
@@ -45,7 +47,7 @@ module tb_ctrl_sys;
     reg [7:0]  ker [0:255];
     reg [31:0] stim [0:1151];
     reg [31:0] expw [0:1023];
-    integer    n_in, n_out, got_out, done_count, acc_count;
+    integer    n_in, n_out, got_out, got_in, done_count, acc_count;
     reg        busy, held, done_prev, expect_ready;
     reg [31:0] held_data;
     integer    s5_early_tiles, s6_overlap_cycles, s6_bwait_cycles;
@@ -105,7 +107,10 @@ module tb_ctrl_sys;
         end else begin
             post_rst <= 1'b0;
             if (^{ready, done, in_ready, out_valid} === 1'bx) fail("X on control output");
-            if (busy && ready)         fail("ready high while busy");
+            if (busy && ready && got_in < n_in) fail("ready high before the job's input is complete");
+`ifndef OVERLAPPED
+            if (busy && ready) fail("ready high while busy (base design: no overlap)");
+`endif
             if (!busy && !ready && !post_rst) fail("ready low while idle");
             if (expect_ready && !ready) fail("ready did not return after done");
             expect_ready <= 1'b0;
@@ -129,8 +134,9 @@ module tb_ctrl_sys;
             end
             done_prev <= done;
 
+            if (in_valid && in_ready) got_in = got_in + 1;
             if (start && ready) begin
-                busy <= 1'b1; got_out = 0; acc_count = acc_count + 1;
+                busy <= 1'b1; got_out = 0; got_in = 0; acc_count = acc_count + 1;
             end
 
             // Coverage counters for S5 and S6
@@ -200,7 +206,7 @@ module tb_ctrl_sys;
 
     initial begin
         seed = 32'hC556C556; errors = 0; cyc = 0;
-        done_count = 0; acc_count = 0; got_out = 0; n_out = 0;
+        done_count = 0; acc_count = 0; got_out = 0; got_in = 0; n_out = 0;
         s5_early_tiles = 0; s6_overlap_cycles = 0; s6_bwait_cycles = 0;
         p_out = 100; long_out = 0; stall_left = 0;
         start = 1'b0; in_valid = 1'b0; in_data = 32'd0; out_ready = 1'b1;
