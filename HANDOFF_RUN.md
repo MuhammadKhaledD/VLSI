@@ -283,3 +283,5 @@ zip -r handoff_results.zip \
 | `full_run.log` | Needed to diagnose any failure |
 
 Also copy the terminal output of the Step 3 and Step 4 scripts into your reply, in case the zip is lost.
+
+Done first 2 runs
