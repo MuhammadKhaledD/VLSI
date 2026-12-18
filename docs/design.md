@@ -334,6 +334,9 @@ Every check runs: Magic and KLayout DRC, LVS, antenna, XOR. The following are wa
    asks for them to be listed and reduced where possible.
    - Submitted run, nom_tt (pins): **1,973 max-slew, 48 max-cap, 312 max-fanout**. All TT corners: slew warnings at
      max_tt 2,680 / min_tt 1,244, cap 57 / 41.
+   - ss and ff corners (not graded, item 4; `final/metrics.json`): worst is max_ss with **22,510 max-slew, 187 max-cap**,
+     which are also the corner-less totals `design__max_slew_violation__count` / `design__max_cap_violation__count`;
+     nom_ss 19,485 / 139, min_ss 15,641 / 90, ff corners 120–401 / 41–55. Max-fanout is 312 at every corner.
    - Reduced from the first full run (3,564 slew, 193 cap at nom_tt) by long-wire buffering
      (`DESIGN_REPAIR_MAX_WIRE_LENGTH` / `GRT_DESIGN_REPAIR_MAX_WIRE_LENGTH` 800 µm, `CTS_CLK_MAX_WIRE_LENGTH`
      400 µm) and by re-running design repair after global routing (`RUN_POST_GRT_DESIGN_REPAIR`).
@@ -446,7 +449,7 @@ SRAM macros as abstract views in both configs (section 6.1).
 | `stress_o1` | 10 jobs with N = K = 16 (O = 1) and extreme M and s |
 | `stress_sat_round` | results that saturate at 255, and sums that land exactly on one half before rounding |
 | `stress_random_0`, `_1` | 10 random jobs each, with random input gaps and output stalls |
-| `stress_long_stall_a`, `_b` | output stalls of up to 900 cycles with heavy input gaps (up to 40 cycles)`_a` |
+| `stress_long_stall_a`, `_b` | output stalls of up to 900 cycles with heavy input gaps (up to 40 cycles) |
 | `stress_chain` | 10 back-to-back jobs alternating N = 64, K = 16 with O = 1 |
 
 K = 1 is outside the legal range (2..16), so it is not tested.
