@@ -1,6 +1,7 @@
 # conv_accel: design document
 
-CMPG307 convolution accelerator, sky130A, LibreLane 3.0.14, `CLOCK_PERIOD` = 13.0 ns.
+**Team T13** — CMPG307 convolution accelerator, sky130A, LibreLane 3.0.14, `CLOCK_PERIOD` = 13.0 ns.
+Repository: <https://github.com/MuhammadKhaledD/VLSI>
 
 The repository holds two versions, both with top module `conv_accel` and the same ports:
 
@@ -362,9 +363,14 @@ Every check runs: Magic and KLayout DRC, LVS, antenna, XOR. The following are wa
 
 ## 8. Team
 
-| Member | Contribution |
-|---|---|
-| [TBD by the team] | [TBD by the team] |
+**Team ID:** `T13` ([GitHub repository](https://github.com/MuhammadKhaledD/VLSI))
+
+| Member | ID | GitHub | Contribution |
+|---|---|---|---|
+| Muhammad Khaled | 91240653 | [@MuhammadKhaledD](https://github.com/MuhammadKhaledD) | Repository setup; Part C (`S5` early compute start and `S6` ping-pong band output across `ctrl_job.v`, `out_buf.v`, `img_mem.v`, `conv_accel.v`), `tb/ctrl/` unit and system tests, verification and documentation updates |
+| Mohamed Hosny | 9230757 | [@MSH-20](https://github.com/MSH-20) | Final testing and verification reviewer across RTL and gate-level suites, corner/stress test review, and pre-submission compliance audit |
+| Adham Mansour | 91240144 | [@adham-19](https://github.com/adham-19) | Feeder read optimizations (`rtl/tile_feeder.v`): `S4` two-entry weight read queue and `S3` two-word pixel prefetch |
+| Hassan Ahmed Eladl | 91240265 | [@Hassan7Eladl](https://github.com/Hassan7Eladl) | Baseline PnR/LVS flow, compute/reset/clock-gating/memory optimizations (`S1`, `S2`, `S9`, `R3` dual-port image reads, `en` fanout/speculative prefetch), LibreLane tuning, verification harnesses (`tb/compute/`, `tb_edge.v`, `tb_abc_critical.v`, `tb_protocol.v`, `tb_conv_accel_batch.v`), overlapped-jobs bonus RTL and full signoff runs (`final/`, `final_overlapped/`, `TA_submission/`), and `docs/design.md` |
 
 ## 9. Bonus (overlapped jobs)
 
@@ -398,7 +404,7 @@ flip-flops in the RTL (top +8, `ctrl_job` −1, `out_buf` +6; 4,090 against 4,07
 - Gate-level simulation of `final_overlapped/nl/conv_accel.nl.v` with the kit testbench: p1–p6 6/6, 0 X/Z.
 - The batch testbench on the same netlist passes p4, p6, the three overlap tests, `stress_o1`, `stress_sat_round`,
   `stress_long_stall_b` and `stress_chain`: 0 X/Z, one `done` per job. For p4, p6 and the overlap tests the batch cycles
-  equal RTL. The base netlist passes the same tests, except `gen_overlap_mix`, which was run on it in RTL only.
+  equal RTL. The base netlist passes the same tests.
 
 **Batch total cycles** (first acceptance to last `done`, same test files and stalls for both versions):
 

@@ -112,7 +112,10 @@ module tb_abc_critical;
         ostall     = (out_mode == 2) ? 800 : 0;
         in_run     = 1'b1;  gap_set = 1'b0;  gap_left = 0;
       end else if (job_active && ready === 1'b1) begin
-        err("ready is 1 while a job is running");
+        if (in_idx < in_end) err("ready is 1 while input words still remain");
+`ifndef OVERLAPPED
+        else err("ready is 1 while a job is running");
+`endif
       end
 
       // ---- input stream
@@ -169,11 +172,11 @@ module tb_abc_critical;
         end
       end
       // read and write of one bank address in the same cycle
-      if (dut.u_img_mem.csb0_0 === 1'b0 && dut.u_img_mem.g0[3] === 1'b1 &&
-          dut.u_img_mem.ad0_0 === {dut.u_img_mem.y0, dut.u_img_mem.x0[3:1]})
+      if (dut.u_img_mem.pcsb0_0 === 1'b0 && dut.u_img_mem.loaded_r === 1'b0 &&
+          dut.u_img_mem.g0 === 1'b1 && dut.u_img_mem.pad0_0 === dut.u_img_mem.ra1_0)
         err("img_mem bank0: write and read of one address");
-      if (dut.u_img_mem.csb0_1 === 1'b0 && dut.u_img_mem.g1[3] === 1'b1 &&
-          dut.u_img_mem.ad0_1 === {dut.u_img_mem.y1, dut.u_img_mem.x1[3:1]})
+      if (dut.u_img_mem.pcsb0_1 === 1'b0 && dut.u_img_mem.loaded_r === 1'b0 &&
+          dut.u_img_mem.g1 === 1'b1 && dut.u_img_mem.pad0_1 === dut.u_img_mem.ra1_1)
         err("img_mem bank1: write and read of one address");
       if (dut.tile_start && !dut.img_loaded) early_tiles = early_tiles + 1;
 

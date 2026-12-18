@@ -27,18 +27,19 @@
 // Read side (tile_feeder): 8 read channels, one per array column.  Channel i
 //   requests the 32-bit word (rq_y, rq_wx) = pixels x = 4*wx .. 4*wx+3 of row y.
 //   rq_valid[i] must be held (with rq_y/rq_wx stable) until rq_ready[i]; the grant
-//   is given in the same cycle (edge E0).  Each bank has one read port (macro
-//   port 1), so per bank the lowest channel number with a request wins; channels
-//   asking for rows of different parity are served in parallel.  The word is
-//   captured at E1 into the channel's 32-bit capture register rsp_data[32*i+:32]
-//   and rsp_valid[i] is high for one cycle after E1 (consumer samples at E2).
+//   is given in the same cycle (edge E0).  Each bank has one dedicated read port
+//   (port 1) and shares port 0 for reads once `loaded` = 1 (R3: two reads per
+//   bank per cycle after load, one during load).  Per bank/port, urgent requests
+//   win before speculative ones, lowest channel first; channels asking for
+//   different banks are served in parallel.  The word is captured at E1 into the
+//   channel's 32-bit capture register rsp_data[32*i+:32] and rsp_valid[i] is
+//   high for one cycle after E1 (consumer samples at E2).
 //   The capture is skipped when rsp_take[i] = 0 (the consumer still needs the old
 //   word); the consumer then simply requests again.  rq_urgent[i] = 1 marks a
 //   demand read; urgent requests win the bank before non-urgent ones.
 //   The capture registers (8 x 32 b) are the only data flip-flops outside the
 //   macros; they let the feeder stream 4 pixels per fetched word.
-//   Do not read a word in the cycle in which it is written (S1: read only after
-//   `loaded`).
+//   Do not read a row before it is complete (S5: only read rows < rows_avail).
 //
 // S5 progressive availability: rows_avail tracks how many complete rows
 //   (0..N) are already written in the macros; tile_feeder only starts a band

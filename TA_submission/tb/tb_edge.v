@@ -103,7 +103,7 @@ module tb_edge;
     endtask
 
     // ---- monitor ----------------------------------------------------------
-    reg     busy, expect_ready, held;
+    reg     busy, expect_ready, held, post_rst;
     reg [31:0] held_data;
     integer got_in, got_out, done_count, acc_count;
     reg     done_prev;
@@ -113,12 +113,16 @@ module tb_edge;
         if (!rst_n) begin
             if (ready !== 1'b0 || done !== 1'b0 || in_ready !== 1'b0 || out_valid !== 1'b0)
                 fail("control output not 0 during reset");
-            busy = 1'b0; held = 1'b0; expect_ready = 1'b0; done_prev = 1'b0;
+            busy = 1'b0; held = 1'b0; expect_ready = 1'b0; done_prev = 1'b0; post_rst = 1'b1;
         end else begin
             if (^{ready, done, in_ready, out_valid} === 1'bx) fail("X on a control output");
             if (out_valid === 1'b1 && ^out_data === 1'bx)     fail("X on out_data");
+            if (busy && ready === 1'b1 && got_in < n_in)      fail("ready high while input remains");
+`ifndef OVERLAPPED
             if (busy && ready !== 1'b0)                       fail("ready high while a job runs");
-            if (!busy && ready !== 1'b1)                      fail("ready low while idle");
+`endif
+            if (!busy && !post_rst && ready !== 1'b1)         fail("ready low while idle");
+            post_rst = 1'b0;
             if (expect_ready && ready !== 1'b1)               fail("ready not back after done");
             expect_ready = 1'b0;
             if (in_ready === 1'b1 && (!busy || got_in >= n_in))
@@ -221,12 +225,14 @@ module tb_edge;
                 @(negedge clk);
             end
             in_valid = 1'b0; in_data = $random(seed);
+`ifndef OVERLAPPED
             if (nn != 0) begin
                 acc_ref = acc_count;
                 offer_config(nn, nk, nm, ns);
                 start   = 1'b1;
                 offered = 1;
             end
+`endif
             if (stop_words < 0) begin
                 guard = 0;
                 while (done_count == before && guard < 400000) begin
@@ -239,6 +245,14 @@ module tb_edge;
                     $finish;
                 end
             end
+`ifdef OVERLAPPED
+            if (nn != 0) begin
+                acc_ref = acc_count;
+                offer_config(nn, nk, nm, ns);
+                start   = 1'b1;
+                offered = 1;
+            end
+`endif
         end
     endtask
 
@@ -380,7 +394,7 @@ module tb_edge;
 
     initial begin
         seed = 32'h0ED6E5E1; errors = 0; cyc = 0; nerr_shown = 0;
-        busy = 0; held = 0; expect_ready = 0; done_prev = 0; done_count = 0;
+        busy = 0; held = 0; expect_ready = 0; done_prev = 0; done_count = 0; post_rst = 1;
         got_in = 0; got_out = 0; acc_count = 0; offered = 0; acc_ref = 0; n_in = 0; n_out = 0; held_data = 0;
         p_out = 100; long_out = 0; stall_left = 0; widx = 0;
         inj_mode = 0; freeze_left = 0; bp_left = 0; in_freeze = 0; in_bp = 0; long_armed = 0; drain_prev = 0;
