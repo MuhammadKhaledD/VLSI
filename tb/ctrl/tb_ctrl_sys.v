@@ -9,6 +9,7 @@
 //      waits cleanly in S_BWAIT without corrupting out_buf.
 //   3. Zero-slack pack_done (O^2 % 4 == 0, e.g. O=16, O=24) with out_ready=1.
 //   4. Back-to-back odd/even band-count jobs and async reset during S_BWAIT.
+//   5. Tile overlap: the array drains a tile while the next tile computes.
 // Overlapped-jobs version: ready may rise before done, once the running job has
 // received all its input words (the next job may then be accepted).
 // ============================================================================
@@ -50,7 +51,7 @@ module tb_ctrl_sys;
     integer    n_in, n_out, got_out, got_in, done_count, acc_count;
     reg        busy, held, done_prev, expect_ready;
     reg [31:0] held_data;
-    integer    s5_early_tiles, s6_overlap_cycles, s6_bwait_cycles;
+    integer    s5_early_tiles, s6_overlap_cycles, s6_bwait_cycles, tile_overlap_cycles;
 
     task fail(input [8*80-1:0] msg);
         begin
@@ -146,6 +147,8 @@ module tb_ctrl_sys;
                 s6_overlap_cycles = s6_overlap_cycles + 1;
             if (dut.u_ctrl_job.st == 3'd5)
                 s6_bwait_cycles = s6_bwait_cycles + 1;
+            if (dut.u_sys_array.drain_active && dut.u_tile_feeder.run)
+                tile_overlap_cycles = tile_overlap_cycles + 1;
         end
     end
 
@@ -207,7 +210,7 @@ module tb_ctrl_sys;
     initial begin
         seed = 32'hC556C556; errors = 0; cyc = 0;
         done_count = 0; acc_count = 0; got_out = 0; got_in = 0; n_out = 0;
-        s5_early_tiles = 0; s6_overlap_cycles = 0; s6_bwait_cycles = 0;
+        s5_early_tiles = 0; s6_overlap_cycles = 0; s6_bwait_cycles = 0; tile_overlap_cycles = 0;
         p_out = 100; long_out = 0; stall_left = 0;
         start = 1'b0; in_valid = 1'b0; in_data = 32'd0; out_ready = 1'b1;
         cfg_image_size = 16; cfg_kernel_size = 2; cfg_scale = 1; cfg_shift = 0;
@@ -230,10 +233,10 @@ module tb_ctrl_sys;
         run_sys_job(16, 16, 1, 16, 0, 0, 100, 0);  // O = 1
         run_sys_job(36, 4, 55, 13, 0, 0, 100, 0);  // O = 33 (5 bands)
 
-        $display("TB_CTRL_SYS coverage: s5_early_tiles=%0d s6_overlap_cycles=%0d s6_bwait_cycles=%0d",
-                 s5_early_tiles, s6_overlap_cycles, s6_bwait_cycles);
-        if (s5_early_tiles == 0 || s6_overlap_cycles == 0 || s6_bwait_cycles == 0)
-            fail("expected S5 early tiles, S6 overlap, and S_BWAIT coverage");
+        $display("TB_CTRL_SYS coverage: s5_early_tiles=%0d s6_overlap_cycles=%0d s6_bwait_cycles=%0d tile_overlap_cycles=%0d",
+                 s5_early_tiles, s6_overlap_cycles, s6_bwait_cycles, tile_overlap_cycles);
+        if (s5_early_tiles == 0 || s6_overlap_cycles == 0 || s6_bwait_cycles == 0 || tile_overlap_cycles == 0)
+            fail("expected S5 early tiles, S6 overlap, S_BWAIT and tile overlap coverage");
 
         if (errors == 0) $display("TB_CTRL_SYS PASS (%0d jobs, %0d cycles)", done_count, cyc);
         else             $display("TB_CTRL_SYS FAIL (%0d errors)", errors);

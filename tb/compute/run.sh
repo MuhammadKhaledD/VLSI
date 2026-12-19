@@ -2,7 +2,7 @@
 # Compute unit tests (Member A):  sh tb/compute/run.sh
 set -eu
 cd "$(dirname "$0")/../.."
-OUT=sim/out
+OUT=${OUT:-sim/out}
 mkdir -p "$OUT"
 
 run() {

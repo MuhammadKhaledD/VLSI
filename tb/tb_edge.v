@@ -4,13 +4,17 @@
 // Same reference model, monitor and job runner as tb_protocol.  Adds, with
 // `force` on conv_accel-internal nets:
 //   T1  stalls that interrupt a speculative image read (infl = 1, rsp_take = 0):
-//       1..3 cycle drain_busy pulses into the feeder while a tile computes
-//   T2  a 60-cycle drain_busy window per tile (C5: arr_en = 0 and every valid = 0)
-//       and 50..80 cycle drain back-pressure (rescale_in_ready = 0 and no data)
+//       1..3 cycle feeder stalls (the feeder's en register en_q forced to 0, so
+//       the array does not advance, as a late memory would do) while a tile computes
+//   T2  a 60-cycle stall window per tile, and 1..8 cycle stalls while the
+//       previous tile's drain overlaps the tile (the drain must stall with it)
 //   T3  back-to-back jobs, large N then small N, N % 4 != 0, no reset between
 //   T4  asynchronous reset while speculative reads are in flight, in the middle
-//       of a stalled drain, with drain_busy forced, and during the image write;
-//       each followed by a clean job
+//       of a stalled overlapping drain, with a stall forced, and during the image
+//       write; each followed by a clean job
+//   Always: no valid lane reaches the array while the feeder is idle (run = 0:
+//       the cycles in which a drain steps and flushes the array pipeline), and
+//       no compute step (arr_en) while a stall is forced.
 //   T5  every image request of every channel is checked: row < N, row <
 //       oy0 + c + K, word inside the row, and row < img_rows_avail (S5).
 //       (img_mem prints ERROR if two writes ever hit one bank port in a cycle.)
@@ -275,9 +279,11 @@ module tb_edge;
     // ========================================================================
     // Edge-case additions (tb_edge only)
     // ========================================================================
-    // inj_mode bit0: 1..3 cycle drain_busy pulses into the feeder during compute
-    //          bit1: one 60-cycle drain_busy window per tile during compute  (C5)
-    //          bit2: 50..80 cycle drain back-pressure (rescale_in_ready = 0)
+    // inj_mode bit0: 1..3 cycle stall pulses into the feeder during compute
+    //          bit1: one 60-cycle stall window per tile during compute
+    //          bit2: 1..8 cycle stalls while a drain overlaps the compute
+    // A stall forces the feeder's en register (en_q) to 0: the array does not advance
+    // while run = 1.  sim_stall_ok tells the feeder's en check that this is a test stall.
     integer inj_mode;
     integer freeze_left, bp_left;
     reg     in_freeze, in_bp, long_armed, drain_prev;
@@ -286,8 +292,7 @@ module tb_edge;
 
     task clear_inj;
         begin
-            if (in_freeze) release dut.drain_busy;
-            if (in_bp) begin release dut.rescale_in_ready; release dut.drain_valid; end
+            if (in_freeze || in_bp) release dut.u_tile_feeder.en_q;
             in_freeze = 1'b0; in_bp = 1'b0; freeze_left = 0; bp_left = 0;
         end
     endtask
@@ -299,44 +304,44 @@ module tb_edge;
         end else begin
             if (dut.tile_start === 1'b1) long_armed = 1'b1;
 
-            // ---- C5: drain_busy into the feeder while a tile computes ------------
+            // ---- stalls into the feeder while a tile computes -----------------------
             if (in_freeze) begin
                 freeze_left = freeze_left - 1;
-                if (freeze_left <= 0) begin release dut.drain_busy; in_freeze = 1'b0; end
+                if (freeze_left <= 0) begin release dut.u_tile_feeder.en_q; in_freeze = 1'b0; end
+            end else if (in_bp) begin
+                // ---- stall while the previous tile's drain overlaps this tile ----------
+                bp_left = bp_left - 1;
+                if (bp_left <= 0) begin release dut.u_tile_feeder.en_q; in_bp = 1'b0; end
             end else if (dut.u_tile_feeder.run === 1'b1) begin
-                if (inj_mode[1] && long_armed && ({$random(seed)} % 100) < 6) begin
-                    force dut.drain_busy = 1'b1; in_freeze = 1'b1; freeze_left = 60;
+                if (inj_mode[2] && dut.u_sys_array.drain_active === 1'b1 &&
+                    ({$random(seed)} % 100) < 30) begin
+                    bp_left = 1 + ({$random(seed)} % 8);
+                    if (bp_left > bp_max) bp_max = bp_left;
+                    force dut.u_tile_feeder.en_q = 1'b0; in_bp = 1'b1; cnt_bp = cnt_bp + 1;
+                end else if (inj_mode[1] && long_armed && ({$random(seed)} % 100) < 6) begin
+                    force dut.u_tile_feeder.en_q = 1'b0; in_freeze = 1'b1; freeze_left = 60;
                     long_armed = 1'b0; cnt_long = cnt_long + 1;
                 end else if (inj_mode[0] && ({$random(seed)} % 100) < 15) begin
-                    force dut.drain_busy = 1'b1; in_freeze = 1'b1;
+                    force dut.u_tile_feeder.en_q = 1'b0; in_freeze = 1'b1;
                     freeze_left = 1 + ({$random(seed)} % 3); cnt_pulse = cnt_pulse + 1;
                 end
-            end
-
-            // ---- drain back-pressure: the array's drain_ready low for 50+ cycles ---
-            if (in_bp) begin
-                bp_left = bp_left - 1;
-                cnt_bp_cycles = cnt_bp_cycles + 1;
-                if (bp_left <= 0) begin
-                    release dut.rescale_in_ready; release dut.drain_valid; in_bp = 1'b0;
-                end
-            end else if (inj_mode[2] && dut.u_sys_array.drain_active === 1'b1 &&
-                         !drain_prev && ({$random(seed)} % 100) < 60) begin
-                bp_left = 50 + ({$random(seed)} % 31);
-                if (bp_left > bp_max) bp_max = bp_left;
-                force dut.rescale_in_ready = 1'b0;      // the array sees no ready ...
-                force dut.drain_valid      = 1'b0;      // ... and rescale sees no data
-                in_bp = 1'b1; cnt_bp = cnt_bp + 1;
             end
             drain_prev = (dut.u_sys_array.drain_active === 1'b1);
         end
     end
 
-    // nothing may reach the array while drain_busy is high (checked at the array edge)
+    // no compute step while a stall is forced; no valid lane while the feeder is idle
+    // (run = 0: a drain then steps every cycle and flushes the array pipeline);
+    // count the drain steps lost to stalls of an overlapping tile
     always @(posedge clk) begin
-        if (rst_n === 1'b1 && in_freeze &&
-            (dut.arr_en !== 1'b0 || (|dut.arr_w_valid) !== 1'b0 || (|dut.arr_p_valid) !== 1'b0))
-            fail("feeder drives the array while drain_busy is high");
+        if (rst_n === 1'b1 && (in_freeze || in_bp) && dut.arr_en !== 1'b0)
+            fail("compute step while a stall is forced");
+        if (rst_n === 1'b1 && dut.arr_run === 1'b0 &&
+            ((|dut.arr_w_valid) !== 1'b0 || (|dut.arr_p_valid) !== 1'b0))
+            fail("valid lane at the array edge while the feeder is idle");
+        if (rst_n === 1'b1 && dut.u_sys_array.drain_active === 1'b1 && dut.arr_run === 1'b1 &&
+            dut.arr_en === 1'b0)
+            cnt_bp_cycles = cnt_bp_cycles + 1;
     end
 
     // ---- read bounds: every request (granted or not) of every channel -----------
@@ -392,6 +397,9 @@ module tb_edge;
         end
     endtask
 
+    // stalls are injected below: tell the feeder's en check (after its own time-0 init)
+    initial #1 dut.u_tile_feeder.sim_stall_ok = 1'b1;
+
     initial begin
         seed = 32'h0ED6E5E1; errors = 0; cyc = 0; nerr_shown = 0;
         busy = 0; held = 0; expect_ready = 0; done_prev = 0; done_count = 0; post_rst = 1;
@@ -421,8 +429,8 @@ module tb_edge;
         run_job(30, 16,  91, 22, 0, 100, 0, -1,   17,  2,   1,  0);
         run_job(17,  2,   1,  0, 0, 100, 0, -1,    0,  0,   0,  0);
 
-        // ---- T1 + T2: stalls into the feeder, drain_busy windows, drain back-pressure
-        $display("TB_EDGE T1/T2 stall injection, drain_busy windows, drain back-pressure");
+        // ---- T1 + T2: stalls into the feeder, long stall windows, overlapped-drain stalls
+        $display("TB_EDGE T1/T2 stall injection, long stall windows, overlapped-drain stalls");
         inj_mode = 7;
         run_job(24,  5, 172, 19, 0, 100, 0, -1,   40,  7, 155, 20);
         run_job(40,  7, 155, 20, 0,  90, 0, -1,   21, 16, 138, 22);
@@ -433,7 +441,7 @@ module tb_edge;
         // ---- T4: reset while reads are in flight (compute), during the drain, ---
         //          during the image write, each followed by a clean job
         $display("TB_EDGE T4 mid-job resets");
-        inj_mode = 4;                                   // reset inside a stalled drain
+        inj_mode = 4;                                   // reset inside a stalled overlapping drain
         run_job(32,  6,  91, 17, 0, 100, 0, 100000,   0, 0, 0, 0);
         wait_state(2);
         repeat (20) @(negedge clk);
@@ -450,9 +458,9 @@ module tb_edge;
         run_job(26,  5, 200, 18, 0, 100, 0, 100000,   0, 0, 0, 0);
         wait_state(1);
         inj_mode = 0;
-        force dut.drain_busy = 1'b1; in_freeze = 1'b1; freeze_left = 1000;
+        force dut.u_tile_feeder.en_q = 1'b0; in_freeze = 1'b1; freeze_left = 1000;
         repeat (7) @(negedge clk);
-        async_reset;                                    // reset while drain_busy is forced
+        async_reset;                                    // reset while a stall is forced
         run_job(19,  4,  99, 16, 0, 100, 0, -1,   0, 0, 0, 0);
 
         run_job(21,  6,  50, 12, 0, 100, 0,  40,   0, 0, 0, 0);   // reset during the image write
@@ -461,9 +469,9 @@ module tb_edge;
         repeat (50) @(negedge clk);
 
         // ---- verdict ---------------------------------------------------------------
-        $display("TB_EDGE coverage: drain_busy pulses=%0d long windows=%0d, drain back-pressure windows=%0d (%0d cycles, longest %0d), refused reads=%0d (%0d with en=0), checked read requests=%0d",
-                 cnt_pulse, cnt_long, cnt_bp, cnt_bp_cycles, bp_max, cnt_refused, cnt_refused_stall, cnt_ro_bound);
-        if (cnt_pulse == 0 || cnt_long == 0 || cnt_bp == 0 || bp_max < 50 ||
+        $display("TB_EDGE coverage: stall pulses=%0d long windows=%0d, overlapped-drain stalls=%0d (longest %0d), drain cycles stalled with the next tile=%0d, refused reads=%0d (%0d with en=0), checked read requests=%0d",
+                 cnt_pulse, cnt_long, cnt_bp, bp_max, cnt_bp_cycles, cnt_refused, cnt_refused_stall, cnt_ro_bound);
+        if (cnt_pulse == 0 || cnt_long == 0 || cnt_bp == 0 || cnt_bp_cycles == 0 ||
             cnt_refused_stall == 0 || cnt_ro_bound == 0) begin
             errors = errors + 1;
             $display("ERROR: an injector or a check was never exercised");

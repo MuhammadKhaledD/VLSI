@@ -1,12 +1,16 @@
 // ============================================================================
 // tb_array_reset.v  --  sys_array + rescale after S2 (Verilog-2005)
 //
-// Feeds whole tiles with the schedule in the sys_array.v header, drains through
+// Feeds whole tiles (per-row skewed weights: the array itself has no schedule,
+// a MAC happens wherever a valid weight meets a valid pixel), drains through
 // rescale and compares every accumulator and pixel with a behavioural model.
 //   * first job after reset (accumulators still X), no X on any accepted beat
 //   * reset asserted in the middle of compute / drain, then the next job
-//   * random `en` stalls, always including the cycle before drain_start and the
-//     cycle before the last MAC; random drain / output back-pressure
+//   * random `en` stalls while `run` = 1, always including the cycle before the
+//     last MAC, and idle cycles (run = 0) before drain_start; the drain steps on
+//     every idle cycle (run = 0) and must not need back-pressure: drain_ready
+//     (rescale in_ready, out_ready = 1 as in the chip) is checked by the array
+//   * east drain order: beat b = 2s + h, lane l = PE(4h + l, 7 - s)
 //   * corners: pixel and weight 0 / 255 (both unsigned), M 1 / 255, s 0 / 31,
 //     K = 1 and K = 16 (largest sum)
 // ============================================================================
@@ -19,13 +23,14 @@ module tb_array_reset;
 
     reg                       rst_n;
     reg                       en;
+    reg                       run;
     reg  [8*`WGT_W-1:0]       w_in;
     reg  [7:0]                w_valid, w_clr;
     reg  [8*`PIX_W-1:0]       p_in;
     reg  [7:0]                p_valid;
     reg                       drain_start;
     wire [`LANES*`ACC_W-1:0]  drain_acc;
-    wire                      drain_valid, drain_ready, drain_done, drain_busy;
+    wire                      drain_valid, drain_ready, drain_done;
     reg  [`M_W-1:0]           cfg_m;
     reg  [`S_W-1:0]           cfg_s;
     wire [`LANES*`PIX_W-1:0]  pix_out;
@@ -33,12 +38,12 @@ module tb_array_reset;
     reg                       out_ready;
 
     sys_array u_arr (
-        .clk(clk), .rst_n(rst_n), .en(en),
+        .clk(clk), .rst_n(rst_n), .en(en), .run(run),
         .w_in(w_in), .w_valid(w_valid), .w_clr(w_clr),
         .p_in(p_in), .p_valid(p_valid),
         .drain_start(drain_start), .drain_acc(drain_acc),
         .drain_valid(drain_valid), .drain_ready(drain_ready),
-        .drain_done(drain_done), .drain_busy(drain_busy)
+        .drain_done(drain_done)
     );
 
     rescale u_res (
@@ -80,13 +85,13 @@ module tb_array_reset;
     always @(negedge clk) begin
         #4;
         if (!rst_n) begin
-            if ({drain_valid, drain_done, drain_busy, out_valid} !== 4'b0000) begin
+            if ({drain_valid, drain_done, out_valid} !== 3'b000) begin
                 errors = errors + 1;
                 $display("ERROR: control outputs not 0 in reset: %b",
-                         {drain_valid, drain_done, drain_busy, out_valid});
+                         {drain_valid, drain_done, out_valid});
             end
         end else begin
-            if (^{drain_valid, drain_ready, drain_done, drain_busy, out_valid} === 1'bx) begin
+            if (^{drain_valid, drain_ready, drain_done, out_valid} === 1'bx) begin
                 errors = errors + 1;
                 $display("ERROR: X on a control output at %0t", $time);
             end
@@ -95,10 +100,10 @@ module tb_array_reset;
                 mi = in_beat / 2;
                 mh = in_beat % 2;
                 for (ml = 0; ml < `LANES; ml = ml + 1)
-                    if (drain_acc[ml*`ACC_W +: `ACC_W] !== gold[7-mi][4*mh+ml]) begin
+                    if (drain_acc[ml*`ACC_W +: `ACC_W] !== gold[4*mh+ml][7-mi]) begin
                         errors = errors + 1;
                         $display("ERROR: job %0d beat %0d lane %0d acc %h expected %h", jobs,
-                                 in_beat, ml, drain_acc[ml*`ACC_W +: `ACC_W], gold[7-mi][4*mh+ml]);
+                                 in_beat, ml, drain_acc[ml*`ACC_W +: `ACC_W], gold[4*mh+ml][7-mi]);
                     end
                 in_beat = in_beat + 1;
             end
@@ -107,7 +112,7 @@ module tb_array_reset;
                 mh = out_beat % 2;
                 for (ml = 0; ml < `LANES; ml = ml + 1)
                     if (pix_out[ml*`PIX_W +: `PIX_W] !==
-                        ref_pix(gold[7-mi][4*mh+ml], cfg_m, cfg_s)) begin
+                        ref_pix(gold[4*mh+ml][7-mi], cfg_m, cfg_s)) begin
                         errors = errors + 1;
                         $display("ERROR: job %0d beat %0d lane %0d pix %h", jobs,
                                  out_beat, ml, pix_out[ml*`PIX_W +: `PIX_W]);
@@ -124,7 +129,7 @@ module tb_array_reset;
         end
     endtask
 
-    task junk_edges;                // must be ignored while en = 0
+    task junk_edges;                // must be ignored while en = 0 and no drain step
         begin
             w_in = {$random(seed), $random(seed)};
             p_in = {$random(seed), $random(seed)};
@@ -197,7 +202,7 @@ module tb_array_reset;
     task do_reset;                  // asserted and released between clock edges
         begin
             #2 rst_n = 1'b0;
-            en = 1'b0; drain_start = 1'b0;
+            en = 1'b0; run = 1'b0; drain_start = 1'b0;
             idle_edges;
             repeat (3) @(negedge clk);
             #2 rst_n = 1'b1;
@@ -221,6 +226,7 @@ module tb_array_reset;
             in_beat = 0; out_beat = 0; done_cnt = 0;
             t_end = k * (k + 7) + 13;       // cycle of the last MAC, PE(7,7)
             t = 0; cyc = 0; stop = 0; last_stall = 0;
+            run = 1'b1;
             while (t <= t_end && !stop) begin
                 if (abort_at >= 0 && cyc == abort_at) stop = 1;
                 else begin
@@ -235,8 +241,9 @@ module tb_array_reset;
                 end
             end
             if (!stop) begin
-                // forced stall in the cycle(s) right before drain_start
-                en = 1'b0; junk_edges;
+                // feeder idle (run = 0, en = 0) for 1..3 cycles before drain_start;
+                // no drain is active, so the rows get no clock and the junk is ignored
+                run = 1'b0; en = 1'b0; junk_edges;
                 repeat (1 + rnd(3)) begin
                     @(negedge clk); cyc = cyc + 1; stalls = stalls + 1;
                 end
@@ -247,8 +254,8 @@ module tb_array_reset;
                 while (out_beat < 16 && !stop) begin
                     if (abort_at >= 0 && cyc >= abort_at) stop = 1;
                     else begin
-                        en = rnd(2);        // ignored while draining
-                        out_ready = (stall_pct == 0) ? 1'b1 : (rnd(100) >= 40);
+                        en = 1'b0;          // feeder idle: the drain steps every cycle
+                        out_ready = 1'b1;   // no back-pressure (out_buf always accepts)
                         @(negedge clk); cyc = cyc + 1;
                         if (cyc > 20000) begin
                             $display("TB_ARRAY_RESET WATCHDOG"); $finish;
@@ -256,7 +263,7 @@ module tb_array_reset;
                     end
                 end
             end
-            en = 1'b0; out_ready = 1'b1;
+            en = 1'b0; run = 1'b0; out_ready = 1'b1;
             if (stop) begin
                 aborted = aborted + 1;
                 do_reset;
@@ -276,7 +283,7 @@ module tb_array_reset;
 
     initial begin
         errors = 0; jobs = 0; aborted = 0; stalls = 0; seed = 32'h5eed;
-        rst_n = 1'b1; en = 1'b0; drain_start = 1'b0; out_ready = 1'b1;
+        rst_n = 1'b1; en = 1'b0; run = 1'b0; drain_start = 1'b0; out_ready = 1'b1;
         cfg_m = 1; cfg_s = 0;
         idle_edges;
         do_reset;
@@ -300,7 +307,7 @@ module tb_array_reset;
         run_job(1,  1, 255, 0,  0, -1);
         run_job(16, 0, 138, 22, 30, -1);
 
-        // random stalls and back-pressure
+        // random stalls
         for (i = 0; i < 40; i = i + 1)
             run_job(1 + rnd(16), (i % 4 == 0) ? 3 : 0, 1 + rnd(255), rnd(32),
                     10 + rnd(50), -1);

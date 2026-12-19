@@ -1,31 +1,40 @@
 // ============================================================================
-// out_buf.v  --  output band buffer and row-major re-ordering (Verilog-2005)
+// out_buf.v  --  output band buffer, row-major words (Verilog-2005)
 //
 // One sky130_sram_1kbyte_1rw1r_32x256_8 macro holds two 128-word band halves
 // (ping-pong via wr_bank / rd_bank): while one half streams a finished band
 // out to out_pack on port 1, the next band writes its tile outputs into the
-// other half on port 0.
+// other half on port 0.  Both the base and the overlapped-jobs version use
+// this file.
 //
-// Storage layout (column-major, so that one drain beat is one word write):
-//     word  = {bank, 2*ox + (ro >> 2)},    byte = ro & 3
-//   ox = output column inside the image (0..62), ro = output row inside the
-//   band (0..7).  A band needs at most 2*62+2 = 126 of the 128 words per half.
+// Storage layout (row-major, 4 pixels per word, as on the output stream):
+//     word  = {bank, ro, cw},   byte = ox & 3,   cw = ox >> 2
+//   ro = output row inside the band (0..7), ox = output column (0..63), so a
+//   half holds 8 rows x 16 words = 128 words.
 //
-// Write side (from rescale): every tile produces 16 beats of 4 pixels.
-//   beat b : i = b/2, h = b%2, lane l  ->  output (oy0 + 4h + l, ox0 + 7 - i)
-//   = word 2*(ox0+7-i) + h, all four bytes written at once (ro = 4h+l).
-//   tile_start (1-cycle pulse) clears the beat counter and latches ox0.
-//   wr_done pulses (cycle after the 16th beat was written).
+// Write side (from rescale): the array drains a tile east, 16 beats of 4
+// pixels (sys_array.v):
+//   beat b = 2*s + h, lane l  ->  output (oy0 + 7 - s, ox0 + 4h + l)
+//   = word {wr_bank, ro = 7 - s, cw = ox0/4 + h}, all four bytes at once.
+//   drain_start (1-cycle pulse, the cycle the drain is started) clears the
+//   beat counter and latches the tile's ox0; the tile's beats arrive from
+//   rescale a few cycles later, and the next drain_start always comes after
+//   them: a tile lasts at least K*(K+7)+7 = 25 array steps (K >= 2), its
+//   drain 16 steps (checked in simulation).
+//   wr_done pulses in the cycle after the 16th beat was written.
 //   Pixels of columns ox >= O or rows ro >= band_rows are written like any
-//   other (edge tiles) but never read: the reader only visits ro < band_rows,
-//   ox < o_cols, which masks out-of-bounds outputs.
+//   other (edge tiles) but never read.
 //
-// Read side (to out_pack): band_start (pulse) starts a read-out of
-//   band_rows * o_cols pixels in row-major order, one pixel per beat
-//   (pix_cnt = 1; out_pack merges them into words).  Each pixel is read from
-//   macro port 1 (1-cycle latency) into a 2-entry queue; a new read is issued
-//   only if the queue cannot overflow.  band_done pulses the cycle after the
-//   last pixel was accepted by out_pack.
+// Read side (to out_pack): band_start (pulse) starts a read-out of the band in
+//   row-major order, one word per beat: for each row ro < band_rows the words
+//   cw = 0 .. ceil(O/4)-1, the last one carrying O mod 4 pixels (pix_cnt) when
+//   O is not a multiple of 4.  out_pack merges the beats into the continuous
+//   output words.  O and the band size are sampled at band_start (with
+//   overlapped jobs the top-level O register may already hold the next job's
+//   O while this band streams).  Each word is read from macro port 1 (1-cycle
+//   latency) into a 2-entry queue; a new read is issued only if the queue
+//   cannot overflow.  band_done pulses the cycle after the last beat was
+//   accepted by out_pack.
 // ============================================================================
 `ifndef ACCEL_DEFS_VH
 `include "accel_defs.vh"
@@ -35,7 +44,7 @@ module out_buf (
     input  wire                 clk,
     input  wire                 rst_n,
     // tile write side
-    input  wire                 tile_start,
+    input  wire                 drain_start,     // a tile's drain starts (latch its ox0)
     input  wire [5:0]           tile_ox0,        // 8 * tile column (0..56)
     input  wire [`WORD_W-1:0]   wr_data,         // 4 pixels from rescale
     input  wire                 wr_valid,
@@ -52,68 +61,69 @@ module out_buf (
 );
 
     // ---- write side ----------------------------------------------------------------
-    reg [4:0] bc;                 // beats written in the current tile (0..16)
-    reg [5:0] ox0_q;
+    reg [3:0] bc;                 // beat of the current tile (0..15)
+    reg [2:0] tx_q;               // tile column (ox0 / 8)
     reg       wr_done_r;
     reg       wr_bank;
     reg       rd_bank;
 
-    wire [2:0] bi = bc[3:1];
-    wire       bh = bc[0];
-    wire [5:0] ox = ox0_q + 6'd7 - {3'b000, bi};
-
     always @(`ACCEL_RST_SENS) begin
         if (!rst_n) begin
-            bc        <= 5'd0;
+            bc        <= 4'd0;
             wr_done_r <= 1'b0;
         end else begin
             wr_done_r <= 1'b0;
-            if (tile_start) begin
-                bc <= 5'd0;
+            if (drain_start) begin
+                bc <= 4'd0;
             end else if (wr_valid) begin
-                bc <= bc + 5'd1;
-                if (bc == 5'd15) wr_done_r <= 1'b1;
+                bc <= bc + 4'd1;
+                if (bc == 4'd15) wr_done_r <= 1'b1;
             end
         end
     end
     always @(posedge clk) begin
-        if (tile_start) ox0_q <= tile_ox0;
+        if (drain_start) tx_q <= tile_ox0[5:3];
     end
 
     assign wr_done = wr_done_r;
 
     // ---- read side -----------------------------------------------------------------------
     reg        rd_act;
-    reg [8:0]  rem_issue;
-    reg [8:0]  rem_pop;
+    reg [7:0]  rem_issue;         // beats still to read (band_rows * ceil(O/4) <= 128)
+    reg [7:0]  rem_pop;           // beats still to hand to out_pack
     reg [2:0]  ro;
-    reg [5:0]  rcol;
-    reg [7:0]  q0, q1;
+    reg [3:0]  rcw;
+    reg [3:0]  lw_q;              // last word column of a row: ceil(O/4) - 1
+    reg [1:0]  lc_q;              // pixels in that word: O mod 4 (0 = 4)
+    reg [31:0] q0, q1;
+    reg [2:0]  c0, c1;
     reg [1:0]  occ;
     reg        infl;
-    reg [1:0]  sel_q;
+    reg [2:0]  cnt_f;             // pixel count of the word in flight
     reg        band_done_r;
 
     wire [`WORD_W-1:0] dout1;
-    wire [7:0] rbyte = (sel_q == 2'd0) ? dout1[7:0]   :
-                       (sel_q == 2'd1) ? dout1[15:8]  :
-                       (sel_q == 2'd2) ? dout1[23:16] : dout1[31:24];
 
     wire       pop   = (occ != 2'd0) & pix_ready;
     wire [2:0] total = {1'b0, occ} + {2'b00, infl} - {2'b00, pop};   // entries after this cycle's pop
-    wire       issue = rd_act & (rem_issue != 9'd0) & (total < 3'd2);
+    wire       issue = rd_act & (rem_issue != 8'd0) & (total < 3'd2);
+    wire       row_end = (rcw == lw_q);
+
+    // band geometry from the inputs (sampled at band_start)
+    wire [`O_W:0] o_p3  = {1'b0, o_cols} + 7'd3;
+    wire [4:0]    nw_in = o_p3[6:2];                                  // ceil(O/4), 1..16
 
     sky130_sram_1kbyte_1rw1r_32x256_8 u_sram (
         .clk0   (clk),
         .csb0   (~wr_valid),
         .web0   (1'b0),
         .wmask0 (4'hF),
-        .addr0  ({wr_bank, ox, bh}),
+        .addr0  ({wr_bank, ~bc[3:1], tx_q, bc[0]}),
         .din0   (wr_data),
         .dout0  (),
         .clk1   (clk),
         .csb1   (~issue),
-        .addr1  ({rd_bank, rcol, ro[2]}),
+        .addr1  ({rd_bank, ro, rcw}),
         .dout1  (dout1)
     );
 
@@ -123,10 +133,10 @@ module out_buf (
             occ         <= 2'd0;
             infl        <= 1'b0;
             band_done_r <= 1'b0;
-            rem_issue   <= 9'd0;
-            rem_pop     <= 9'd0;
+            rem_issue   <= 8'd0;
+            rem_pop     <= 8'd0;
             ro          <= 3'd0;
-            rcol        <= 6'd0;
+            rcw         <= 4'd0;
             wr_bank     <= 1'b0;
             rd_bank     <= 1'b0;
         end else begin
@@ -136,16 +146,16 @@ module out_buf (
                 rd_bank   <= wr_bank;
                 wr_bank   <= ~wr_bank;
                 ro        <= 3'd0;
-                rcol      <= 6'd0;
+                rcw       <= 4'd0;
                 occ       <= 2'd0;
                 infl      <= 1'b0;
-                rem_issue <= band_rows * o_cols;
-                rem_pop   <= band_rows * o_cols;
+                rem_issue <= band_rows * nw_in;
+                rem_pop   <= band_rows * nw_in;
             end else if (rd_act) begin
-                // queue: pop from the head, push the pixel that was read last cycle
+                // queue: pop from the head, push the word that was read last cycle
                 if (pop) begin
-                    rem_pop <= rem_pop - 9'd1;
-                    if (rem_pop == 9'd1) begin
+                    rem_pop <= rem_pop - 8'd1;
+                    if (rem_pop == 8'd1) begin
                         band_done_r <= 1'b1;
                         rd_act      <= 1'b0;
                     end
@@ -161,42 +171,46 @@ module out_buf (
                 // read issue
                 infl <= issue;
                 if (issue) begin
-                    rem_issue <= rem_issue - 9'd1;
-                    if (rcol == o_cols - 6'd1) begin
-                        rcol <= 6'd0;
-                        ro   <= ro + 3'd1;
+                    rem_issue <= rem_issue - 8'd1;
+                    if (row_end) begin
+                        rcw <= 4'd0;
+                        ro  <= ro + 3'd1;
                     end else begin
-                        rcol <= rcol + 6'd1;
+                        rcw <= rcw + 4'd1;
                     end
                 end
             end
         end
     end
 
-    // queue data and read byte select (no reset)
+    // band geometry, pixel count of the word in flight, queue data (no reset)
     always @(posedge clk) begin
-        if (issue) sel_q <= ro[1:0];
+        if (band_start) begin
+            lw_q <= nw_in[3:0] - 4'd1;
+            lc_q <= o_cols[1:0];
+        end
+        if (issue) cnt_f <= (row_end && (lc_q != 2'd0)) ? {1'b0, lc_q} : 3'd4;
         if (rd_act) begin
             if (pop) begin
                 if (infl) begin
                     if (occ == 2'd1) begin
-                        q0 <= rbyte;
+                        q0 <= dout1;  c0 <= cnt_f;
                     end else begin
-                        q0 <= q1;
-                        q1 <= rbyte;
+                        q0 <= q1;     c0 <= c1;
+                        q1 <= dout1;  c1 <= cnt_f;
                     end
                 end else begin
-                    q0 <= q1;
+                    q0 <= q1;  c0 <= c1;
                 end
             end else if (infl) begin
-                if (occ == 2'd0) q0 <= rbyte;
-                else             q1 <= rbyte;
+                if (occ == 2'd0) begin q0 <= dout1;  c0 <= cnt_f; end
+                else             begin q1 <= dout1;  c1 <= cnt_f; end
             end
         end
     end
 
-    assign pix_data  = {24'd0, q0};
-    assign pix_cnt   = 3'd1;
+    assign pix_data  = q0;
+    assign pix_cnt   = c0;
     assign pix_valid = (occ != 2'd0);
     assign band_done = band_done_r;
 
@@ -207,6 +221,10 @@ module out_buf (
                 $display("ERROR t=%0t: out_buf: write collides with active read bank %0d", $time, wr_bank);
             if (band_start && rd_act)
                 $display("ERROR t=%0t: out_buf: band_start while previous band still streaming", $time);
+            if (drain_start && wr_valid)
+                $display("ERROR t=%0t: out_buf: drain_start while a tile's beats still arrive", $time);
+            if (wr_done_r && bc != 4'd0)
+                $display("ERROR t=%0t: out_buf: beat count not 16 at wr_done", $time);
         end
     end
 `endif

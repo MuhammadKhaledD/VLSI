@@ -4,6 +4,11 @@
 // Tests S5 band-readiness gating, S6 ping-pong buffering inside out_buf,
 // S_BWAIT backpressure safety, zero-slack pack_done (O^2 % 4 == 0), O=1,
 // back-to-back odd/even band jobs without reset, and async reset recovery.
+// The tile responder models feeder + array + rescale: drain_start a compute
+// time after tile_start, then the 16 east-drain beats (row-major words) with a
+// random latency and random gaps, written while the next tile computes; the
+// next drain_start never comes before the previous tile's last beat (as in the
+// array, where a tile is longer than its drain).
 // ============================================================================
 `timescale 1ns/1ps
 
@@ -23,6 +28,7 @@ module tb_ctrl_unit;
     reg  [31:0] ob_wr_data;
     reg         ob_wr_valid;
     wire        ob_wr_done;
+    reg         drain_start;
     wire        tile_start, band_start;
     wire [5:0]  tile_oy0, tile_ox0;
     wire [3:0]  band_rows;
@@ -60,6 +66,7 @@ module tb_ctrl_unit;
         .job_o       (job_o_r),
         .kern_loaded (kern_loaded),
         .rows_avail  (rows_avail),
+        .drain_start (drain_start),
         .wr_done     (ob_wr_done),
         .band_done   (ob_band_done),
         .pack_done   (op_done),
@@ -75,7 +82,7 @@ module tb_ctrl_unit;
     out_buf u_obuf (
         .clk        (clk),
         .rst_n      (rst_n),
-        .tile_start (tile_start),
+        .drain_start(drain_start),
         .tile_ox0   (tile_ox0),
         .wr_data    (ob_wr_data),
         .wr_valid   (ob_wr_valid),
@@ -112,7 +119,7 @@ module tb_ctrl_unit;
     reg [7:0]  grid [0:4095];
     reg [31:0] expw [0:1023];
     integer    cur_n, cur_k, cur_o, n_out, got_out;
-    integer    tile_delay, out_prob, stall_left, long_stall;
+    integer    tile_delay, out_prob, stall_left, long_stall, gap_prob;
     reg        job_running, held;
     reg [31:0] held_data;
     reg        done_seen;
@@ -128,19 +135,24 @@ module tb_ctrl_unit;
         end
     endtask
 
-    // Tile responder: waits `tile_delay` cycles after tile_start, then writes
-    // 16 drain beats matching sys_array's exact column-major order:
-    //   beat b: i = b/2, h = b%2, lane l -> (oy0 + 4*h + l, ox0 + 7 - i)
-    integer beat_idx, delay_cnt;
-    reg     tile_pend;
-    reg [5:0] lat_oy0, lat_ox0;
+    // Tile responder.  Compute side: drain_start `tile_delay` cycles after
+    // tile_start (not before the previous tile's beats are all written).  Write
+    // side: after a random latency of 0..4 cycles, 16 beats in the array's east
+    // drain order, with random gaps (array stalls):
+    //   beat b: s = b/2, h = b%2, lane l -> output (oy0 + 7 - s, ox0 + 4*h + l)
+    integer beat_idx, delay_cnt, wlat;
+    reg     tile_pend, wr_pend;
+    reg [5:0] lat_oy0, lat_ox0, w_oy0, w_ox0;
 
     always @(posedge clk) begin
         cyc = cyc + 1;
         if (!rst_n) begin
             tile_pend <= 1'b0;
+            wr_pend   <= 1'b0;
             beat_idx  <= 0;
             delay_cnt <= 0;
+            wlat      <= 0;
+            drain_start <= 1'b0;
             ob_wr_valid <= 1'b0;
             ob_wr_data  <= 32'd0;
             held        <= 1'b0;
@@ -155,28 +167,44 @@ module tb_ctrl_unit;
                     if (!kern_loaded || rows_avail < req)
                         fail("tile_start before kern_loaded and rows_avail >= req");
                 end
+                if (tile_pend) fail("tile_start while the previous tile computes");
                 tile_pend <= 1'b1;
                 lat_oy0   <= tile_oy0;
                 lat_ox0   <= tile_ox0;
                 delay_cnt <= tile_delay;
-                beat_idx  <= 0;
             end
 
-            // Drive 16 beats after tile_delay
-            ob_wr_valid <= 1'b0;
-            if (tile_pend) begin
+            // compute side: drain_start after the compute time
+            drain_start <= 1'b0;
+            if (tile_pend && !tile_start) begin
                 if (delay_cnt > 0) begin
                     delay_cnt <= delay_cnt - 1;
-                end else begin
+                end else if (!wr_pend) begin
+                    drain_start <= 1'b1;
+                    tile_pend   <= 1'b0;
+                    wr_pend     <= 1'b1;
+                    beat_idx    <= 0;
+                    wlat        <= {$random(seed)} % 5;
+                    w_oy0       <= lat_oy0;
+                    w_ox0       <= lat_ox0;
+                end
+            end
+
+            // write side: 16 beats
+            ob_wr_valid <= 1'b0;
+            if (wr_pend) begin
+                if (wlat > 0) begin
+                    wlat <= wlat - 1;
+                end else if (({$random(seed)} % 100) >= gap_prob) begin
                     begin : mk_beat
-                        integer bi, bh, l, ry, rx;
+                        integer bs, bh, l, ry, rx;
                         reg [31:0] wd;
-                        bi = beat_idx / 2;
+                        bs = beat_idx / 2;
                         bh = beat_idx % 2;
                         wd = 32'd0;
                         for (l = 0; l < 4; l = l + 1) begin
-                            ry = lat_oy0 + 4 * bh + l;
-                            rx = lat_ox0 + 7 - bi;
+                            ry = w_oy0 + 7 - bs;
+                            rx = w_ox0 + 4 * bh + l;
                             if (ry < cur_o && rx < cur_o)
                                 wd[8*l +: 8] = grid[ry * cur_o + rx];
                             else
@@ -184,8 +212,8 @@ module tb_ctrl_unit;
                         end
                         ob_wr_valid <= 1'b1;
                         ob_wr_data  <= wd;
-                        if (beat_idx == 15) tile_pend <= 1'b0;
-                        else                beat_idx  <= beat_idx + 1;
+                        if (beat_idx == 15) wr_pend  <= 1'b0;
+                        else                beat_idx <= beat_idx + 1;
                     end
                 end
             end
@@ -234,7 +262,9 @@ module tb_ctrl_unit;
         integer r, c, p;
         begin
             cur_n = n; cur_k = k; cur_o = n - k + 1;
-            tile_delay = tdel; out_prob = p_out; long_stall = l_stall;
+            // compute time of a tile: K*(K+7)+7 >= 25 steps for K >= 2 (24 cycles
+            // from tile_start to drain_start at the least), plus the given extra
+            tile_delay = 23 + tdel; out_prob = p_out; long_stall = l_stall;
             n_out = (cur_o * cur_o + 3) / 4;
             for (r = 0; r < cur_o; r = r + 1)
                 for (c = 0; c < cur_o; c = c + 1)
@@ -286,7 +316,8 @@ module tb_ctrl_unit;
 
     initial begin
         seed = 32'hC0117E57; errors = 0; cyc = 0; jobs_done = 0;
-        job_running = 1'b0; tile_pend = 1'b0; ob_wr_valid = 1'b0;
+        job_running = 1'b0; tile_pend = 1'b0; wr_pend = 1'b0; ob_wr_valid = 1'b0;
+        drain_start = 1'b0; gap_prob = 0;
         start = 1'b0; kern_loaded = 1'b0; rows_avail = 7'd0;
         cfg_n = 7'd16; cfg_k = 5'd2; cfg_o = 6'd15;
         rst_n = 1'b0; out_ready = 1'b1;
@@ -295,19 +326,27 @@ module tb_ctrl_unit;
         repeat (2) @(negedge clk);
 
         // 1) Zero-slack pack_done cases (O^2 % 4 == 0) with out_ready=1
-        run_unit_job(17, 2, 2, 100, 0, 0);   // O = 16 (2 bands, 256 px)
-        run_unit_job(26, 3, 2, 100, 0, 0);   // O = 24 (3 bands, 576 px)
-        run_unit_job(64, 3, 2, 100, 0, 0);   // O = 62 (8 bands, 3844 px)
+        gap_prob = 0;
+        run_unit_job(17, 2, 1, 100, 0, 0);   // O = 16 (2 bands, 256 px)
+        run_unit_job(26, 3, 1, 100, 0, 0);   // O = 24 (3 bands, 576 px)
+        run_unit_job(64, 3, 1, 100, 0, 0);   // O = 62 (8 bands, 3844 px)
 
-        // 2) O = 1 (single pixel) and odd band counts / odd pixel counts
-        run_unit_job(16, 16, 2, 100, 0, 0);  // O = 1  (1 band, 1 px)
-        run_unit_job(19, 3,  2, 100, 0, 0);  // O = 17 (3 bands, 289 px)
+        // 2) O = 1 (single pixel) and odd band counts / odd pixel counts, beat gaps
+        gap_prob = 30;
+        run_unit_job(16, 16, 1, 100, 0, 0);  // O = 1  (1 band, 1 px)
+        run_unit_job(19, 3,  1, 100, 0, 0);  // O = 17 (3 bands, 289 px)
+        run_unit_job(18, 2,  5, 100, 0, 0);  // O = 17 (last word of a row: 1 px)
+        run_unit_job(21, 3,  9, 100, 0, 0);  // O = 19 (3 px)
+        run_unit_job(29, 2,  0, 100, 0, 0);  // O = 28 (row = 7 words)
 
-        // 3) Fast compute vs long output backpressure (forces S_BWAIT on prev band)
-        run_unit_job(64, 2, 1, 100, 0, 0);   // O = 63: compute faster than 504-px stream!
-        run_unit_job(32, 3, 1, 50,  1, 0);   // O = 30 + 600-cycle out_ready stalls
+        // 3) Fast compute vs output backpressure (forces S_BWAIT on prev band)
+        gap_prob = 0;
+        run_unit_job(64, 2, 0, 30, 0, 0);    // O = 63, out_ready 30%
+        gap_prob = 20;
+        run_unit_job(32, 3, 0, 50, 1, 0);    // O = 30 + 600-cycle out_ready stalls
 
         // 4) Progressive S5 rows_avail with compute catching up between bands
+        gap_prob = 10;
         run_unit_job(32, 5, 2, 100, 0, 1);   // O = 28, progressive rows_avail
         run_unit_job(64, 16, 2, 80, 0, 1);   // O = 49, progressive rows_avail
 
@@ -321,7 +360,8 @@ module tb_ctrl_unit;
         while (!ready) @(posedge clk);
         @(negedge clk);
         start = 1'b0;
-        repeat (150) @(negedge clk);
+        repeat (600) @(negedge clk);
+        if (u_ctrl.st !== 3'd5) fail("reset test: ctrl_job not in S_BWAIT");
         #1 rst_n = 1'b0;
         #1 if (ready !== 1'b0 || done !== 1'b0 || out_valid !== 1'b0)
             fail("async reset did not clear ctrl/output signals");

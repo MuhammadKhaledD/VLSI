@@ -10,28 +10,38 @@
 //
 // Edge vectors are flattened: lane r (or c) occupies bits [8*lane +: 8].
 //
-// Feeding schedule (see tb_sys_array.v, task set_edges), L = K + 7, tap order
-// kr outer / kc inner, t = cycle counted in `en` cycles:
-//   column c, t = kr*L + x + c        : pixel I[oy0+c+kr][ox0+x], x = 0..L-1
-//   row    r, t = kr*L + (r+kc) + r   : weight W[kr][kc], w_clr when kr=kc=0
-// i.e. pixels are delayed c cycles per column, weights 2r cycles per row.
+// Feeding schedule (tile_feeder.v, L = K + 7, t counts `en` cycles): every row
+// sees the same weight stream and column c is delayed c cycles, so all eight
+// PEs of column c take their taps in the same cycles:
+//   first tap (w_clr) of column c at t = 7 + c,  last tap at t = K*L - 1 + c.
 //
-// Drain (after all MACs are done; edge inputs idle):
-//   drain_start pulse -> 16 beats of 4 x 24-bit values.  Each array row is read
-//   at the bottom edge as two beats (columns 0..3, then 4..7), then the whole
-//   array shifts one row down.  Bottom row is PE row 7 first, so beat b carries
-//        shift i = b/2, half h = b%2, lane l :  acc of PE(7-i, 4*h + l)
-//        = output (oy0 + 4*h + l, ox0 + 7 - i)
-//   (column-major with descending column offset; out_buf addressing re-orders)
-// The shift only happens on the cycle the second beat of a row is accepted, so
-// drain_ready can stall at any time without losing data.  drain_done is a
-// 1-cycle pulse in the cycle after the 16th beat was accepted.
-// While draining, the global `en` is ignored (the array shifts only on accept).
+// Drain, east (after the last tap of column 7, t = K*L + 6):
+//   drain_start pulse -> 16 beats of 4 x 24-bit values, read at the RIGHT edge
+//   (column 7).  Beat b = 2*s + h: rows 4h .. 4h+3 of column 7, after s shifts,
+//        lane l :  acc of PE(4h + l, 7-s)  =  output (oy0 + 7 - s, ox0 + 4h + l)
+//   so every beat is 4 consecutive pixels of ONE output row (row-major word).
+//   After the second beat of a column (b odd) the sums move one column east;
+//   column c takes its western neighbour's sum only for shifts 1..c (then it
+//   holds only junk), so column 0 never shifts.
+//
+// Overlap with the next tile: the drain does not stop the array.  A drain step
+// (one beat) happens in every cycle while the feeder is idle (run = 0) and in
+// every `en` cycle while the next tile runs (run = 1; a stalled array also
+// stalls the drain, a step is always one edge of the row clocks).  Column c is
+// last read at beat 2c+1 (by column c+1, or by the right edge for c = 7), and
+// the next tile's first tap reaches column c at its t = 7 + c.  The next tile's
+// t = 0 comes at the earliest with beat 1 (beat 0 is always a free step: run
+// is still 0 in the first drain cycle), so its first tap in column c comes at
+// beat >= 8 + c >= 2c+1 for every c <= 7: a sum is always read before the
+// next tile overwrites it (checked below in simulation).  A tile lasts at
+// least K*L + 7 = 25 steps, so a drain (16 steps) always ends before the next
+// drain_start.  drain_ready must be 1 on every step (rescale has no back
+// pressure); simulation checks it.
 //
 // Clock gating: each PE row has its own integrated clock gate.  The row clock
-// has an edge exactly when the PEs advance: a compute step (`en`), an accepted
-// drain beat, or reset.  The PEs have no enable input of their own, so `en` only
-// drives the 8 gate cells.  The drain sequencer below stays on the free-running clk.
+// has an edge exactly when the PEs advance: a compute step (`en`) or a drain
+// step.  The PEs have no enable input of their own.  The drain sequencer below
+// stays on the free-running clk.
 // ============================================================================
 `ifndef ACCEL_DEFS_VH
 `include "accel_defs.vh"
@@ -40,7 +50,8 @@
 module sys_array (
     input  wire                         clk,
     input  wire                         rst_n,
-    input  wire                         en,            // compute advance / stall
+    input  wire                         en,            // compute advance (feeder)
+    input  wire                         run,           // feeder is in a tile (en may stall)
     // left edge: one weight lane per row
     input  wire [8*`WGT_W-1:0]          w_in,
     input  wire [7:0]                   w_valid,
@@ -52,89 +63,83 @@ module sys_array (
     input  wire                         drain_start,
     output wire [`LANES*`ACC_W-1:0]     drain_acc,
     output wire                         drain_valid,
-    input  wire                         drain_ready,
-    output wire                         drain_done,
-    output wire                         drain_busy
+    input  wire                         drain_ready,   // must be 1 (checked in simulation)
+    output wire                         drain_done
 );
 
     localparam ROWS = 8;
     localparam COLS = 8;
 
     // ---- drain sequencer ----------------------------------------------------------
-    // drain_active drives the PE array (pe_drain, pe_en: ~1,600 loads).  drain_busy_q is a
-    // second flop with the same D, clock and reset that only feeds the feeder (drain_busy),
-    // so the feeder's control logic does not wait for the high-fanout net.  (* keep *) on
-    // both stops Yosys from merging the two identical registers.
-    (* keep *) reg drain_active;
-    (* keep *) reg drain_busy_q;
-    reg       half;            // 0: columns 0..3, 1: columns 4..7
-    reg [2:0] row_cnt;         // rows already shifted out
+    reg       drain_active;
+    reg [3:0] b;               // beat 0..15: s = b[3:1] shifts done, h = b[0] row half
     reg       done_r;
 
-    wire beat_acc   = drain_active & drain_ready;
-    wire shift_now  = beat_acc & half;                // second beat of a row accepted
-    wire pe_en      = drain_active ? shift_now : en;
-    wire pe_drain   = drain_active;
+    wire dstep = drain_active & (en | ~run);          // one beat in this cycle
 
-    assign drain_valid = drain_active;
+    assign drain_valid = dstep;
     assign drain_done  = done_r;
-    assign drain_busy  = drain_busy_q;
 
     always @(`ACCEL_RST_SENS) begin
         if (!rst_n) begin
             drain_active <= 1'b0;
-            drain_busy_q <= 1'b0;
-            half         <= 1'b0;
-            row_cnt      <= 3'd0;
+            b            <= 4'd0;
             done_r       <= 1'b0;
         end else begin
             done_r <= 1'b0;
-            if (drain_start && !drain_active) begin
+            if (drain_start) begin
                 drain_active <= 1'b1;
-                drain_busy_q <= 1'b1;
-                half         <= 1'b0;
-                row_cnt      <= 3'd0;
-            end else if (beat_acc) begin
-                half <= ~half;
-                if (half) begin
-                    row_cnt <= row_cnt + 3'd1;
-                    if (row_cnt == 3'd7) begin
-                        drain_active <= 1'b0;
-                        drain_busy_q <= 1'b0;
-                        done_r       <= 1'b1;
-                    end
+                b            <= 4'd0;
+            end else if (dstep) begin
+                b <= b + 4'd1;
+                if (b == 4'd15) begin
+                    drain_active <= 1'b0;
+                    done_r       <= 1'b1;
                 end
             end
         end
     end
 
+    // shift enables: after the second beat of a column (b odd) column c takes the
+    // sum of column c-1 for shifts s+1 <= c, i.e. b[3:1] < c.  Column 0 never shifts.
+    wire [COLS-1:0] col_shift;
+    genvar r, c, l;
+    generate
+        for (c = 0; c < COLS; c = c + 1) begin : g_sh
+            if (c == 0) begin : g_c0
+                assign col_shift[c] = 1'b0;
+            end else begin : g_cn
+                assign col_shift[c] = dstep & b[0] & (b[3:1] < c);
+            end
+        end
+    endgenerate
+
     // enable of the row clock gates: exactly the cycles in which the PEs advance
-    // (compute step or an accepted drain beat); the PEs have no enable of their own.
-    // No reset term: the only PE registers that need reset (valid/clear bits) reset
+    // (compute step or drain step); the PEs have no enable of their own.  No reset
+    // term: the only PE registers that need reset (valid/clear bits) reset
     // asynchronously and need no clock edge.
-    wire cg_en = pe_en;
+    wire cg_en = en | (drain_active & ~run);
 
     // ---- interconnect (flattened) ------------------------------------------------------
-    // horizontal: node (r,c) = input of PE(r,c); node (r,COLS) is the unused east end
+    // horizontal: node (r,c) = input of PE(r,c); node (r,COLS) is the east end
     wire [ROWS*(COLS+1)*`WGT_W-1:0] wh_d;
     wire [ROWS*(COLS+1)-1:0]        wh_v;
     wire [ROWS*(COLS+1)-1:0]        wh_c;
+    wire [ROWS*(COLS+1)*`ACC_W-1:0] ah;        // node (r,0) = zero, node (r,c+1) = acc_r of PE(r,c)
     // vertical: node (r,c) = input of PE(r,c); node (ROWS,c) is the south end
     wire [(ROWS+1)*COLS*`PIX_W-1:0] pv_d;
     wire [(ROWS+1)*COLS-1:0]        pv_v;
-    wire [(ROWS+1)*COLS*`ACC_W-1:0] av;        // node 0 = zero, node r+1 = acc_r of row r
 
-    genvar r, c, l;
     generate
         for (r = 0; r < ROWS; r = r + 1) begin : g_left
             assign wh_d[(r*(COLS+1))*`WGT_W +: `WGT_W] = w_in[r*`WGT_W +: `WGT_W];
             assign wh_v[r*(COLS+1)]                    = w_valid[r];
             assign wh_c[r*(COLS+1)]                    = w_clr[r];
+            assign ah[(r*(COLS+1))*`ACC_W +: `ACC_W]   = {`ACC_W{1'b0}};
         end
         for (c = 0; c < COLS; c = c + 1) begin : g_top
             assign pv_d[c*`PIX_W +: `PIX_W] = p_in[c*`PIX_W +: `PIX_W];
             assign pv_v[c]                  = p_valid[c];
-            assign av[c*`ACC_W +: `ACC_W]   = {`ACC_W{1'b0}};
         end
 
         for (r = 0; r < ROWS; r = r + 1) begin : g_row
@@ -154,29 +159,54 @@ module sys_array (
                 pe u_pe (
                     .clk         (row_clk),
                     .rst_n       (rst_n),
-                    .drain_en    (pe_drain),
+                    .shift       (col_shift[c]),
                     .w_in        (wh_d[(r*(COLS+1)+c)*`WGT_W +: `WGT_W]),
                     .w_valid     (wh_v[r*(COLS+1)+c]),
                     .w_clr       (wh_c[r*(COLS+1)+c]),
+                    .acc_w       (ah[(r*(COLS+1)+c)*`ACC_W +: `ACC_W]),
                     .p_in        (pv_d[(r*COLS+c)*`PIX_W +: `PIX_W]),
                     .p_valid     (pv_v[r*COLS+c]),
-                    .acc_n       (av[(r*COLS+c)*`ACC_W +: `ACC_W]),
                     .w_out       (wh_d[(r*(COLS+1)+c+1)*`WGT_W +: `WGT_W]),
                     .w_valid_out (wh_v[r*(COLS+1)+c+1]),
                     .w_clr_out   (wh_c[r*(COLS+1)+c+1]),
+                    .acc_r       (ah[(r*(COLS+1)+c+1)*`ACC_W +: `ACC_W]),
                     .p_out       (pv_d[((r+1)*COLS+c)*`PIX_W +: `PIX_W]),
-                    .p_valid_out (pv_v[(r+1)*COLS+c]),
-                    .acc_r       (av[((r+1)*COLS+c)*`ACC_W +: `ACC_W])
+                    .p_valid_out (pv_v[(r+1)*COLS+c])
                 );
             end
         end
 
-        // bottom edge: PE row 7, columns 0..3 or 4..7 -> 4 rescale lanes
+        // right edge: column 7, rows 0..3 or 4..7 -> 4 rescale lanes
         for (l = 0; l < `LANES; l = l + 1) begin : g_lane
             assign drain_acc[l*`ACC_W +: `ACC_W] =
-                half ? av[(ROWS*COLS + 4 + l)*`ACC_W +: `ACC_W]
-                     : av[(ROWS*COLS     + l)*`ACC_W +: `ACC_W];
+                b[0] ? ah[((4 + l)*(COLS+1) + COLS)*`ACC_W +: `ACC_W]
+                     : ah[(l      *(COLS+1) + COLS)*`ACC_W +: `ACC_W];
         end
     endgenerate
+
+`ifndef SYNTHESIS
+    // ---- simulation-only checks of the overlap contract ----------------------------------
+    // A tap (MAC) in column c is legal only once column c's sum has been read by the
+    // drain: at beat 2c+1 or later (same edge allowed: the reader samples first).
+    integer rr, cc;
+    reg     tap;
+    always @(posedge clk) begin
+        if (rst_n) begin
+            if (drain_start && drain_active)
+                $display("ERROR t=%0t: sys_array: drain_start while a drain is active", $time);
+            if (dstep && drain_ready !== 1'b1)
+                $display("ERROR t=%0t: sys_array: drain step without drain_ready", $time);
+            if (cg_en && drain_active) begin
+                for (cc = 0; cc < COLS; cc = cc + 1) begin
+                    tap = 1'b0;
+                    for (rr = 0; rr < ROWS; rr = rr + 1)
+                        tap = tap | (wh_v[rr*(COLS+1)+cc] & pv_v[rr*COLS+cc]);
+                    if (tap && (b < 2*cc + 1))
+                        $display("ERROR t=%0t: sys_array: tap in column %0d at drain beat %0d", $time, cc, b);
+                end
+            end
+        end
+    end
+`endif
 
 endmodule

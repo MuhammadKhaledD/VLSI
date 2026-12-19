@@ -4,18 +4,23 @@
 // Neighbour-to-neighbour data flow, exactly one register per hop:
 //   weights : West -> East   (w_in/w_valid/w_clr  ->  w_out/w_valid_out/w_clr_out)
 //   pixels  : North -> South (p_in/p_valid        ->  p_out/p_valid_out)
-//   results : North -> South during drain (acc_n -> acc_r, acc_r is also the
-//             output that the southern neighbour sees as its acc_n)
+//   results : West -> East during the drain (acc_w -> acc_r; acc_r is also the
+//             output that the eastern neighbour sees as its acc_w)
 // No broadcast, no delay FIFOs: the only state is the two pass-through
 // registers, the valid/clear bits and the 24-bit accumulator.
 //
-// Compute  (!drain_en): if w_valid && p_valid
+// Every clock edge of the (gated) row clock does one of:
+//   shift  (shift = 1): acc_r <= acc_w   (drain: one column east per shift)
+//   MAC    (w_valid && p_valid):
 //             acc_r <= w_clr ? w_in*p_in : acc_r + w_in*p_in
 //          the first tap of a tile carries w_clr and so replaces the old sum
 //          (no separate clear cycle).
-// Drain    ( drain_en): acc_r <= acc_n   (one row down per clock edge)
-// There is no enable input: sys_array gates the row clock with the advance
-// enable, so a stalled PE gets no clock edge and every register holds.
+//   hold   otherwise.
+// shift and a MAC never meet in one PE: the drain frees column c (its value has
+// moved on to column c+1) before the next tile's first tap reaches column c
+// (sys_array.v, "Overlap"); sys_array checks this in simulation.
+// There is no enable input: sys_array gates the row clock, so a stalled PE gets
+// no clock edge and every register holds.
 //
 // Reset (ACCEL_RST_SENS) clears only the valid/clr bits.  The data registers
 // (w_out, p_out, acc_r) carry no reset: acc_r is unknown until the first tap of
@@ -28,15 +33,15 @@
 module pe (
     input  wire                 clk,           // gated row clock: edges only when the PE advances
     input  wire                 rst_n,
-    input  wire                 drain_en,      // 1: shift accumulators south
+    input  wire                 shift,         // 1: take the western neighbour's sum (drain)
     // from West
     input  wire [`WGT_W-1:0]    w_in,
     input  wire                 w_valid,
     input  wire                 w_clr,
+    input  wire [`ACC_W-1:0]    acc_w,         // west neighbour's acc_r
     // from North
     input  wire [`PIX_W-1:0]    p_in,
     input  wire                 p_valid,
-    input  wire [`ACC_W-1:0]    acc_n,         // north neighbour's acc_r
     // to East
     // (* keep *): all 8 rows see the same weight stream, so the 512 w_out flops have
     // identical D inputs across rows.  They are distinct registers (the neighbour-only
@@ -44,10 +49,10 @@ module pe (
     (* keep *) output reg  [`WGT_W-1:0]    w_out,
     (* keep *) output reg                  w_valid_out,
     (* keep *) output reg                  w_clr_out,
+    output reg  [`ACC_W-1:0]    acc_r,
     // to South
     output reg  [`PIX_W-1:0]    p_out,
-    (* keep *) output reg                  p_valid_out,
-    output reg  [`ACC_W-1:0]    acc_r
+    (* keep *) output reg                  p_valid_out
 );
 
     wire [`WGT_W+`PIX_W-1:0] prod = w_in * p_in;      // 16-bit unsigned product
@@ -102,8 +107,8 @@ module pe (
     always @(posedge clk) begin
         w_out <= w_in;
         p_out <= p_in;
-        if (drain_en)
-            acc_r <= acc_n;
+        if (shift)
+            acc_r <= acc_w;
         else if (mac)
             acc_r <= acc_mac;
     end

@@ -104,12 +104,12 @@ module conv_accel (
     wire [63:0] arr_p_in;
     wire [7:0]  arr_p_valid;
     wire        drain_start;
+    wire        arr_run;
     wire        feeder_busy;
 
     wire [95:0] drain_acc;
     wire        drain_valid;
     wire        drain_done;
-    wire        drain_busy;
     wire        rescale_in_ready;
 
     wire [31:0] rescaled_pix;
@@ -212,7 +212,6 @@ module conv_accel (
         .rsp_take    (img_rsp_take),
         .rq_ready    (img_rq_ready),
         .rsp_data    (img_rsp_data),
-        .drain_busy  (drain_busy),
         .arr_en      (arr_en),
         .arr_w_in    (arr_w_in),
         .arr_w_valid (arr_w_valid),
@@ -220,6 +219,7 @@ module conv_accel (
         .arr_p_in    (arr_p_in),
         .arr_p_valid (arr_p_valid),
         .drain_start (drain_start),
+        .arr_run     (arr_run),
         .busy        (feeder_busy)
     );
 
@@ -227,6 +227,7 @@ module conv_accel (
         .clk         (clk),
         .rst_n       (rst_n),
         .en          (arr_en),
+        .run         (arr_run),
         .w_in        (arr_w_in),
         .w_valid     (arr_w_valid),
         .w_clr       (arr_w_clr),
@@ -236,8 +237,7 @@ module conv_accel (
         .drain_ready (rescale_in_ready),
         .drain_acc   (drain_acc),
         .drain_valid (drain_valid),
-        .drain_done  (drain_done),
-        .drain_busy  (drain_busy)
+        .drain_done  (drain_done)
     );
 
     rescale u_rescale (
@@ -256,7 +256,7 @@ module conv_accel (
     out_buf u_out_buf (
         .clk        (clk),
         .rst_n      (rst_n),
-        .tile_start (tile_start),
+        .drain_start(drain_start),
         .tile_ox0   (tile_ox0),
         .wr_data    (rescaled_pix),
         .wr_valid   (rescaled_valid),
@@ -295,6 +295,7 @@ module conv_accel (
         .job_o       (cfg_o_r),
         .kern_loaded (kern_loaded),
         .rows_avail  (img_rows_avail),
+        .drain_start (drain_start),
         .wr_done     (obuf_wr_done),
         .band_done   (obuf_band_done),
         .pack_done   (opack_done),

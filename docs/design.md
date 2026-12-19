@@ -41,10 +41,11 @@ job's scale M (1..255) and shift s (0..31).
                           tile_feeder
                                |      weights enter at the left edge, pixels at the top
             sys_array: 8 x 8 pe, output-stationary
-                               |      drain: 16 beats of 4 accumulators (24 b)
+                               |      drain east: 16 beats of 4 accumulators (24 b),
+                               |      during the next tile's compute
                   rescale (4 lanes, 3 stages)
                                |
-                out_buf (1 KB, two band halves)
+          out_buf (1 KB, two band halves, row-major words)
                                |
                            out_pack
                                |
@@ -58,12 +59,12 @@ ctrl_job: job FSM; starts bands and tiles; drives ready and done
 | `in_unpack` | Sends the first ⌈K²/4⌉ input words to `kern_mem` and the next ⌈N²/4⌉ to `img_mem`. It zeroes the unused bytes of a block's last word and gives that word a byte enable. Pure pass-through, no added latency. |
 | `kern_mem` | Kernel store: one 1 KB macro. It takes the writes during load and one weight read per cycle afterwards, both on macro port 0. |
 | `img_mem` | Image store: two 2 KB banks. It splits each stream word into byte-masked writes of image rows and serves 8 read channels, one per array column, with per-bank arbitration. |
-| `tile_feeder` | Schedules one 8×8 output tile: one weight stream for all rows (2-entry elastic queue) and one pixel stream per column. The next image word is requested speculatively. The array advances (`en`) only when every input it needs is present, so memory latency only stalls it. |
-| `sys_array`, `pe` | 8×8 output-stationary systolic array. Weights hop west→east and pixels north→south, one register per hop. Each PE holds a 24-bit accumulator. After the last MAC the accumulators shift down and leave at the bottom edge, 4 per beat, in 16 beats. |
+| `tile_feeder` | Schedules one 8×8 output tile: one weight stream for all rows and one pixel stream per column. The weights pass a 2-entry shift-register queue whose head is copied into one 8-bit register per array row. The next image word is requested speculatively. The array advances (`en`) only when every input it needs is present, so memory latency only stalls it; `en` is a register, computed one cycle ahead from the next state. |
+| `sys_array`, `pe` | 8×8 output-stationary systolic array. Weights hop west→east and pixels north→south, one register per hop. Each PE holds a 24-bit accumulator. After the last MAC the accumulators shift east and leave at the right edge in 16 beats of 4, each beat 4 consecutive pixels of one output row. The drain runs while the next tile computes. |
 | `rescale` | 4-lane, 3-stage pipeline: `acc·M`, then + rounding constant, then `>> s` with saturation to 255. |
-| `out_buf` | One 1 KB macro used as two 128-word halves (ping-pong). One band writes its tiles into one half while the previous band streams out of the other. Converts the drain's column-major order to row-major. |
-| `out_pack` | Packs pixels into 32-bit words, zero-pads the last word and pulses `pack_done`. |
-| `ctrl_job` | Job FSM (IDLE, WLOAD, TSTART, TWAIT, BWAIT, BSTART, WPACK): band and tile sequencing, compute during load, band output overlap. |
+| `out_buf` | One 1 KB macro used as two 128-word halves (ping-pong). One band writes its tiles into one half while the previous band streams out of the other. Each drain beat is written as one row-major word of 4 pixels, and the reader sends one word (up to 4 pixels) per cycle. |
+| `out_pack` | Merges the 1–4-pixel beats into continuous 32-bit words, zero-pads the last word and pulses `pack_done`. |
+| `ctrl_job` | Job FSM (IDLE, WLOAD, TSTART, TWAIT, TLAST, BWAIT, BSTART, WPACK): band and tile sequencing, compute during load, tile overlap, band output overlap. |
 
 ### 2.2 Mapping and tiling
 
@@ -71,15 +72,19 @@ ctrl_job: job FSM; starts bands and tiles; drives ready and done
   rows. Its ⌈O/8⌉ tiles run left to right, then the next band starts.
 - **Feed.** For kernel row kr, column c streams image row oy0 + c + kr, L = K + 7 pixels (8 outputs plus the
   K − 1 halo). One weight stream feeds all rows.
-- **Tile time.** A tile takes **K·(K + 7) + 7 compute cycles**, then a 16-beat drain. MAC utilisation is
-  K/(K + 7): 30 % at K = 3, 70 % at K = 16.
+- **Tile time.** A tile takes **K·(K + 7) + 7 array steps**. MAC utilisation is K/(K + 7): 30 % at K = 3,
+  70 % at K = 16.
+- **Tile overlap.** The 16-beat drain of a tile runs during the next tile of the band: the next tile starts as
+  soon as the last tap is done (`drain_start`). Column c is read for the last time at drain beat 2c + 1, before the
+  next tile's first tap reaches it (beat ≥ 8 + c), so no sum is overwritten. Only the last drain of a band is
+  waited for (TLAST, 2.5).
 - **p6 (graded).** Both jobs use N = 64:
-  - job 0 (K = 3): 64 tiles × 37 cycles;
-  - job 1 (K = 16): 49 tiles × 375 cycles.
+  - job 0 (K = 3): 64 tiles × 37 steps;
+  - job 1 (K = 16): 49 tiles × 375 steps.
 - **Compute during load.** A band starts once the kernel and the band's rows (up to oy0 + K + 7) are in memory.
 - **Output overlap.** A finished band streams out of one `out_buf` half while the next band computes into the other.
-- **Output bound.** `out_buf` reads one pixel per cycle. Job 0 has 3,844 output pixels but only 2,368 compute
-  cycles, so it is output-bound.
+- **Output rate.** `out_buf` sends one word of up to 4 pixels per cycle: job 0 of p6 (3,844 output pixels) needs
+  992 read beats against 2,368 compute steps, so the output side no longer limits it.
 
 ### 2.3 Large kernels
 
@@ -122,9 +127,12 @@ K = 16 needs no special mode: each kernel row is simply a longer phase (L = 23 c
 version). For each band:
 
 1. **WLOAD:** wait for the kernel and the band's rows.
-2. **TSTART, TWAIT:** pulse `tile_start` for each tile and wait for its 16 drain beats.
-3. **BWAIT:** wait if the previous band is still streaming out.
-4. **BSTART:** pulse `band_start` for the `out_buf` reader.
+2. **TSTART, TWAIT:** pulse `tile_start` for each tile and wait for its last tap (`drain_start`); its drain then
+   runs during the next tile.
+3. **TLAST:** after the band's last tile, wait until every drain of the band is written to `out_buf` (drains
+   started minus `wr_done` pulses = 0).
+4. **BWAIT:** wait if the previous band is still streaming out.
+5. **BSTART:** pulse `band_start` for the `out_buf` reader.
 
 After the last band, WPACK waits for the last output word and pulses `done`.
 
@@ -195,6 +203,49 @@ and LibreLane version, at nom_tt:
    - A single gate for the whole array was tried and reverted. With one clock, synthesis merged the identical
      weight-pipeline flip-flops of rows 1–7 into row 0.
    - One flop then drove 8 rows: that broke the neighbour-only pipeline and slowed the MAC paths.
+5. **Tile overlap: east drain during the next tile, row-major `out_buf` (run `n1` and later).**
+   - **Before.** The accumulators drained down to the bottom edge, and the next tile waited for the 16 drain
+     beats. `out_buf` turned the column-major beats into row-major order and read out one pixel per cycle, so
+     small-K jobs were output-bound (p6 job 0: 3,844 pixels, 2,368 compute cycles).
+   - **Change.** The sums shift east and leave at column 7; beat b = 2s + h carries the 4 pixels
+     (oy0 + 7 − s, ox0 + 4h .. 4h + 3), one row-major word. The drain advances with the array clock (every `en`
+     cycle while the next tile runs, every cycle while the feeder is idle), so the next tile starts right after
+     the last tap (2.2). `out_buf` writes each beat as one word at {half, row, ox/4} and reads one word per cycle;
+     `out_pack` merges the 1–4-pixel beats. The controller waits for drains only at the end of a band (TLAST).
+   - **Measured (RTL, the same cycles at gate level, 5.2).** p6 **25,422 → 23,159 cycles (−8.9 %)**: job 0
+     4,646 → 3,254, job 1 20,776 → 19,905. p1 384 → 284, p2 772 → 640, p3 2,913 → 2,733, p4 381/3,535/384 →
+     244/3,091/284, p5 1,520 → 996.
+   - **Same step (`STAMidPNR-2`, 2000 × 1400 die), against the previous submission's RTL:** setup ws
+     +3.738 → +3.773 ns, stdcell 600,641 → 598,408 µm², 22.66 → 22.75 mW.
+6. **Shorter control paths into the array and the image banks (run `n4` and later).** They target the three worst
+   signoff paths of the previous submission: feeder `en` → `img_mem` arbitration → bank address (+0.904 ns),
+   weight-queue head select → 14-buffer broadcast → row-7 MAC (+1.266 ns), and `in_unpack` word counter →
+   last-word detect → bank write mask (+2.197 ns).
+   - **Registered `en`.** `en` was a wide AND of `run`, the eight column-ready flags and the weight-ready flag.
+     It is now a flip-flop loaded with the same AND of the next-state values, so it leaves a register. Simulation
+     checks it against the combinational form every cycle.
+   - **Weight queue.** The 2-entry queue is a shift register (head always in entry 0, no head pointer). Its next
+     head value is loaded into **one 8-bit register per array row**, so each row's left-edge input comes from its
+     own register instead of a broadcast tree. The 64 flops are `sky130_fd_sc_hd__dfxtp_1` instances with
+     `keep`, because synthesis would merge eight identical registers into one; simulation uses a behavioural
+     register and checks it against the queue head.
+   - **Registered last-word flag** in `in_unpack` (`last_q` = remaining words == 0, updated with the counter).
+   - **Measured.** p1–p6 cycles unchanged. Same step as `n1`: `STAMidPNR-1` setup ws +2.704 → +3.062 ns,
+     `STAMidPNR-2` +3.773 → +3.806 ns, stdcell 598,408 → 591,371 µm², power 22.75 → 23.36 mW (clock network
+     4.88 → 5.29 mW), flip-flops after synthesis 4,136 → 4,193.
+   - **Not kept:** a request bound that does not wait for `en` (shorter request path): p6 25,550 cycles, +10.3 %.
+7. **Wider die, 2600 × 1400 µm (run `n6` and later).** The graded area is standard cells plus macros, so the die
+   size itself is not graded. The macros keep their places on the left; the array gets 600 µm more width.
+   - With the new RTL on the 2000 × 1400 die, global routing did not converge: `n1` and `n4` still had overflow
+     after 50 extra iterations and went on to repeated rounds with the clock non-default rules disabled (`n4`:
+     6 rounds in over an hour); both were stopped.
+     A soft placement obstruction in the channel between the macros (`n5`) still left 2,122 overflow edges after 50
+     iterations.
+   - At 2600 × 1400, global routing converged after 21 extra iterations (1 min 54 s), with a lower placement
+     congestion estimate (`GPL` routability 1.094 and 26.3 % overflowed tiles against 1.148 and 34.6 % for `n4`).
+     Same step as `n4`: `STAMidPNR-2` setup ws +3.821 ns (+3.806), hold +0.295 ns.
+8. **Not kept, other:** the 1 KB macro `sram_1rw1r_32_256_8_sky130` (smaller, 168,000 µm²) draws 19.03 pJ per clock
+   edge against 9.59 pJ for `sky130_sram_1kbyte_1rw1r_32x256_8`.
 
 Worst paths after global routing (partial run P-FINAL), all within 0.18 ns of each other:
 1. Feeder weight-queue select → PE multiply-add → accumulator: 8.89 ns, full cycle (+3.565 ns).
@@ -207,24 +258,25 @@ the most against the global-route estimate (section 5.2).
 
 ## 4. Flip-flops per block
 
-These counts come from a Yosys synthesis of the submitted RTL with the hierarchy kept. LibreLane flattens the design,
-after which cross-block optimisation leaves **4,078 flip-flops** (749 `dfrtp`, 1 `dfstp`, 3,328 `dfxtp`) plus
-8 clock-gate cells (`dlclkp`). That is the LibreLane synthesis report of the final configuration.
+These counts come from a Yosys synthesis (`synth -noabc`) of the submitted RTL with the hierarchy kept. LibreLane
+flattens the design, after which cross-block optimisation leaves **4,193 flip-flops** (746 `dfrtp`, 2 `dfstp`,
+3,381 `dfxtp_2` and the 64 instantiated `dfxtp_1`) plus 8 clock-gate cells (`dlclkp`). That is the LibreLane
+synthesis report of the submitted run.
 
 | Block | Flip-flops | What they store |
 |---|---|---|
 | `conv_accel` (top) | 31 | latched job configuration: N 7, K 5, M 8, s 5, O 6 bits |
-| `ctrl_job` | 22 | FSM state, band/tile position (ty, tx), rows needed, output-busy and done flags, `ready` |
-| `in_unpack` | 28 | stream phase (kernel/image), remaining-word counter, block sizes |
+| `ctrl_job` | 25 | FSM state (one-hot after Yosys FSM recoding), band/tile position (ty, tx), rows needed, pending-drain counter, output-busy and done flags, `ready` |
+| `in_unpack` | 29 | stream phase (kernel/image), remaining-word counter and its last-word flag, block sizes |
 | `kern_mem` | 12 | write address, `loaded`, read valid, byte select |
 | `img_mem` | 352 | 8 × 32-bit read-capture registers and their valids; the held third write (data, address, mask); write position and rows-loaded counters; read-grant registers |
-| `tile_feeder` | 517 | per-column pixel pin, valid, word address and request state; 2-entry weight queue; phase/schedule counters; latched tile origin and job size |
+| `tile_feeder` | 573 | per-column pixel pin, valid, word address and request state; 2-entry weight queue and the 8 × 8-bit per-row weight registers; registered `en`; phase/schedule counters; latched tile origin and job size |
 | `sys_array` (control) | 6 | drain sequencer |
 | `pe` × 64 | 43 each, **2,752** | weight pipeline (8 bits + valid + clear), pixel pipeline (8 bits + valid), 24-bit accumulator |
 | `rescale` | 305 | 3 pipeline stages × 4 lanes (32-bit products, 33-bit sums, 8-bit pixels), shift and valid bits |
-| `out_buf` | 64 | drain-beat counter, tile origin, ping-pong bank bits, read-out counters, 2-entry pixel queue |
+| `out_buf` | 117 | drain-beat counter, tile word column, ping-pong bank bits, latched O and band rows, read-out counters, 2-entry word queue (2 × 32 bits + pixel counts) |
 | `out_pack` | 75 | 32-bit output word, 24-bit residual, word counter and flags |
-| **Total (hierarchical)** | **4,164** | 4,078 after flattening |
+| **Total (hierarchical)** | **4,277** | 4,193 after flattening |
 
 ## 5. PPA
 
@@ -380,18 +432,20 @@ kernel and image then load, and its first band computes, while the previous job'
 still streams out. Outputs leave in job order, and `done` pulses once per job, after its last word. At most two jobs
 are in flight: one streaming out, one loading or computing.
 
-**RTL.** Three files differ from the base; the other modules are shared. The module names are unchanged, so each file
+**RTL.** Two files differ from the base; the other modules are shared. The module names are unchanged, so each file
 list compiles exactly one version and the same testbenches run on both.
 
 | Overlapped file | Replaces | Change |
 |---|---|---|
 | `rtl/ctrl_job_overlapped.v` | `rtl/ctrl_job.v` | The WPACK state is gone: after the last band's BSTART the FSM returns to IDLE. `done` is `out_pack`'s `pack_done`. BWAIT still keeps the bands in job order. |
 | `rtl/conv_accel_overlapped.v` | `rtl/conv_accel.v` | One-entry queue for `out_pack`: a job accepted while the previous job's words are still being sent keeps its O (`o_pend`) and starts `out_pack` in the cycle of the previous `pack_done`. `ready` stays low while a job waits there. |
-| `rtl/out_buf_overlapped.v` | `rtl/out_buf.v` | O is latched at `band_start` (`oc_q`), because the top-level O register already holds the next job's value while the last band streams out. |
 
+The shared `out_buf` samples O and the band size at `band_start`, because with overlapped jobs the top-level O
+register may already hold the next job's value while the last band streams out; the base version uses the same file.
 The pixels of the next job cannot reach `out_pack` early, because `out_buf` streams the bands in order. `rescale` and
-`tile_feeder` need no change: all tiles of the last band are rescaled and written before BSTART. The design adds 13
-flip-flops in the RTL (top +8, `ctrl_job` −1, `out_buf` +6; 4,090 against 4,078 after flattening) and no memory.
+`tile_feeder` need no change: all tiles of the last band are rescaled and written before BSTART (TLAST waits for
+the last drain). The design adds 6 flip-flops in the RTL (top +8, `ctrl_job` −2; 4,283 against 4,277 with the
+hierarchy kept, FO_FF_FLAT against 4,193 after flattening) and no memory.
 
 **Verification** (Icarus 12.0; `FILES=rtl/files_overlapped.f sh sim/run_all.sh`, add `STRESS=1` for the stress tests):
 

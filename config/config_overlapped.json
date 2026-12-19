@@ -16,7 +16,7 @@
     "dir::../rtl/kern_mem.v",
     "dir::../rtl/img_mem.v",
     "dir::../rtl/tile_feeder.v",
-    "dir::../rtl/out_buf_overlapped.v",
+    "dir::../rtl/out_buf.v",
     "dir::../rtl/ctrl_job_overlapped.v",
     "dir::../rtl/conv_accel_overlapped.v"
   ],
@@ -98,13 +98,13 @@
   "DIE_AREA": [
     0,
     0,
-    2000,
+    2600,
     1400
   ],
   "CORE_AREA": [
     20,
     20,
-    1980,
+    2580,
     1380
   ],
   "PL_TARGET_DENSITY_PCT": 40,

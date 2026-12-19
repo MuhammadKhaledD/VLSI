@@ -10,11 +10,17 @@
 //   compute to catch up with loading, the FSM waits in WLOAD before the next
 //   band until its rows arrive.
 //
+// Tile overlap: a tile's sums leave the array in a 16-beat drain that runs
+//   while the next tile computes (sys_array.v), so the next tile of the band
+//   starts as soon as the feeder reports the last tap (drain_start).  Before a
+//   band is handed to the out_buf reader, every drain of the band must have
+//   been written (drains started minus wr_done pulses = 0).
+//
 // S6 (overlap band output): out_buf holds two band halves in ping-pong.  When
-//   a band's last tile finishes (wr_done), if the previous band is still
-//   streaming out (out_busy) we wait in BWAIT; otherwise we pulse band_start in
-//   BSTART and immediately advance to the next band's tiles while the current
-//   band streams out.
+//   a band's last tile is written, if the previous band is still streaming out
+//   (out_busy) we wait in BWAIT; otherwise we pulse band_start in BSTART and
+//   immediately advance to the next band's tiles while the current band
+//   streams out.
 //
 // Overlapped jobs (bonus): after the last band's BSTART the compute side is
 //   finished with the job, so the FSM returns to IDLE at once and raises ready
@@ -25,10 +31,12 @@
 //
 //   IDLE   : ready = 1.  accept (start & ready) -> WLOAD
 //   WLOAD  : wait band_ready (kern_loaded & rows_avail >= req) -> TSTART
-//   TSTART : 1-cycle tile_start pulse (feeder, out_buf)        -> TWAIT
-//   TWAIT  : wait wr_done (16 drain beats are in out_buf)
+//   TSTART : 1-cycle tile_start pulse (feeder)                 -> TWAIT
+//   TWAIT  : wait drain_start (the tile's last tap is done)
 //              more tiles in band -> TSTART (tx+1)
-//              else if out_busy & !band_done -> BWAIT, else    -> BSTART
+//              else                                            -> TLAST
+//   TLAST  : wait until the band's drains are all in out_buf (no drain pending)
+//              out_busy & !band_done -> BWAIT, else            -> BSTART
 //   BWAIT  : wait band_done (previous band finished streaming) -> BSTART
 //   BSTART : 1-cycle band_start pulse (out_buf reader)
 //              last band -> IDLE, else (next_band_ready ? TSTART : WLOAD)
@@ -49,6 +57,7 @@ module ctrl_job (
     input  wire [`O_W-1:0]      job_o,         // O of the accepted job (stable after accept)
     input  wire                 kern_loaded,   // kern_mem.loaded
     input  wire [`N_W-1:0]      rows_avail,    // img_mem.rows_avail
+    input  wire                 drain_start,   // feeder: a tile's last tap is done, its drain starts
     input  wire                 wr_done,       // out_buf: one tile written
     input  wire                 band_done,     // out_buf: one band streamed
     input  wire                 pack_done,     // out_pack: last word accepted
@@ -67,11 +76,13 @@ module ctrl_job (
     localparam [2:0] S_TWAIT  = 3'd3;
     localparam [2:0] S_BSTART = 3'd4;
     localparam [2:0] S_BWAIT  = 3'd5;
+    localparam [2:0] S_TLAST  = 3'd6;
 
     reg [2:0] st;
     reg [3:0] ty, tx;                           // band and tile index (0..7)
     reg [3:0] rows_q;                           // rows of the current band
     reg       out_busy;                         // out_buf is streaming a band (any job)
+    reg [1:0] dpend;                            // drains started, not yet written to out_buf
 
     wire [3:0] nt     = job_o[5:3] + {3'b000, (job_o[2:0] != 3'b000)}; // ceil(O/8), 1..8
     wire [7:0] o_rem  = {2'b00, job_o} - {1'b0, ty, 3'b000};          // rows left from this band
@@ -113,7 +124,12 @@ module ctrl_job (
             ty          <= 4'd0;
             tx          <= 4'd0;
             out_busy    <= 1'b0;
+            dpend       <= 2'd0;
         end else begin
+            // drains in flight: at most one (a tile is longer than a drain), counted
+            // anyway so that the band hand-over never depends on that timing
+            dpend <= dpend + {1'b0, drain_start} - {1'b0, wr_done};
+
             // track out_buf reader occupancy (kept across jobs)
             if (st == S_BSTART)
                 out_busy <= 1'b1;
@@ -135,14 +151,19 @@ module ctrl_job (
                     st <= S_TWAIT;
                 end
                 S_TWAIT: begin
-                    if (wr_done) begin
+                    if (drain_start) begin
                         if (tx == nt - 4'd1) begin
-                            if (out_busy && !band_done) st <= S_BWAIT;
-                            else                        st <= S_BSTART;
+                            st <= S_TLAST;
                         end else begin
                             tx <= tx + 4'd1;
                             st <= S_TSTART;
                         end
+                    end
+                end
+                S_TLAST: begin
+                    if ((dpend == 2'd0) || ((dpend == 2'd1) && wr_done)) begin
+                        if (out_busy && !band_done) st <= S_BWAIT;
+                        else                        st <= S_BSTART;
                     end
                 end
                 S_BWAIT: begin
@@ -162,9 +183,18 @@ module ctrl_job (
         end
     end
 
-    // rows of the band to stream: latched while the last tile of the band is written
+    // rows of the band to stream (ty is constant until BSTART)
     always @(posedge clk) begin
         if (st == S_TWAIT) rows_q <= rows_w;
     end
+
+`ifndef SYNTHESIS
+    always @(posedge clk) begin
+        if (rst_n && wr_done && dpend == 2'd0 && !drain_start)
+            $display("ERROR t=%0t: ctrl_job: wr_done without a pending drain", $time);
+        if (rst_n && drain_start && !wr_done && dpend == 2'd2)
+            $display("ERROR t=%0t: ctrl_job: more than two drains pending", $time);
+    end
+`endif
 
 endmodule

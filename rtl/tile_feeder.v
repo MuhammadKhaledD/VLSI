@@ -15,8 +15,8 @@
 //     pixel I[oy0+c+kr][ox0 + x] with x = L-1-tau (descending), 0 outside the
 //     image.  (Column c is delayed c cycles; the array adds the row skew.)
 //   The array consumes index t on every `en` cycle; the last MAC is at t = KL+6,
-//   after that drain_start is pulsed (1 cycle).  While run = 0 all valids are 0
-//   so the 8 drain shifts flush the array pipeline.
+//   after that drain_start is pulsed (1 cycle) and run falls.  While run = 0 all
+//   valids are 0, so drain steps that happen then flush the array pipeline.
 //
 // No compute index t is kept.  The control state is
 //   ts, ts_lo, ph : position inside the phase (t mod L), "ts < 7", phase number
@@ -32,7 +32,9 @@
 //
 // Elastic operation: en = 1 only when the weight pin and every column pin
 //   hold the item for the current t (or need none).  Memory latencies simply
-//   stall the array.  en = 0 and all valids = 0 while drain_busy (C5).
+//   stall the array.  The drain of the previous tile does not stop the feeder:
+//   the next tile may start while the array still drains (sys_array.v, Overlap);
+//   `run` tells the array when a stalled `en` must also stall its drain.
 //
 // Per column c: one 8-bit pixel pin register, the img_mem capture register
 //   (word of 4 pixels, the only word buffer) and its tag.  Items are loaded in
@@ -72,7 +74,6 @@ module tile_feeder (
     input  wire [7:0]           rq_ready,
     input  wire [8*`WORD_W-1:0] rsp_data,
     // sys_array edges
-    input  wire                 drain_busy,
     output wire                 arr_en,
     output wire [8*`WGT_W-1:0]  arr_w_in,
     output wire [7:0]           arr_w_valid,
@@ -80,6 +81,7 @@ module tile_feeder (
     output wire [8*`PIX_W-1:0]  arr_p_in,
     output wire [7:0]           arr_p_valid,
     output wire                 drain_start,
+    output wire                 arr_run,         // a tile is being fed (sys_array drain pacing)
     output wire                 busy
 );
 
@@ -98,7 +100,6 @@ module tile_feeder (
     // ---- weight engine -----------------------------------------------------------------
     reg [7:0]  wdata_q0, wdata_q1;
     reg        wclr_q0, wclr_q1;
-    reg        whead;
     reg [1:0]  wcount;
     reg        wreq_pending, wreq_clr;
     reg [7:0]  waddr;            // kernel index of the next real weight to read
@@ -108,6 +109,7 @@ module tile_feeder (
     reg [4:0]  k_q;
 
     wire [7:0] col_ready;
+    wire [7:0] pv_d;             // next value of each column's pin-valid bit
 
     // tile constants, computed from the tile_start inputs
     wire [6:0] pxs_w = {1'b0, tile_ox0} + {2'b00, cfg_k} + 7'd6;   // first column of a row: ox0+L-1
@@ -168,13 +170,10 @@ module tile_feeder (
                         sim_refused[0] + sim_refused[1] + sim_refused[2] + sim_refused[3] +
                         sim_refused[4] + sim_refused[5] + sim_refused[6] + sim_refused[7]
                     );
-                // C5: nothing reaches the array while it drains
-                if (drain_busy && (arr_en || (|arr_w_valid) || (|arr_p_valid)))
-                    $display("ERROR t=%0t: tile_feeder drives the array while drain_busy", $time);
                 // the queue head is the weight of the current t
-                if (cons_w && (whead ? sh_wtag_q1 : sh_wtag_q0) !== sh_t)
+                if (cons_w && sh_wtag_q0 !== sh_t)
                     $display("ERROR t=%0t: tile_feeder weight tag %0d at t=%0d", $time,
-                             (whead ? sh_wtag_q1 : sh_wtag_q0), sh_t);
+                             sh_wtag_q0, sh_t);
                 // the virtual-cycle / window state matches the shadow t
                 if (run && (virt !== ((sh_t % l_q) < 7 || sh_t >= k_q * l_q)))
                     $display("ERROR t=%0t: tile_feeder virt state wrong at t=%0d", $time, sh_t);
@@ -187,7 +186,11 @@ module tile_feeder (
     wire virt  = ts_lo | ~rng[0];
     wire w_hit = ~virt & (wcount != 2'd0);
     wire w_rdy = virt | (wcount != 2'd0);
-    wire en    = run & ~drain_busy & (&col_ready) & w_rdy;
+    // en (the array advances) is a register: en_q is computed one cycle ahead from the
+    // next-state values of the terms run & (&col_ready) & w_rdy, so the wide en net starts
+    // at a flip-flop instead of an AND over all columns (timing; no cycle changes).
+    reg  en_q;
+    wire en    = en_q;
     wire cons_w = en & ~virt;
     // Reserve queue space for the response arriving now, then account for
     // the item consumed now. A new request is allowed only if its next-cycle
@@ -198,15 +201,75 @@ module tile_feeder (
     assign rd_req = w_issue;
     assign rd_idx = waddr;
 
-    wire w_pv = run & ~drain_busy & w_hit;
+    wire w_pv = run & w_hit;
     assign arr_en      = en;
-    assign arr_w_in    = {8{whead ? wdata_q1 : wdata_q0}};
+    // Left-edge weight registers: one copy of the queue head (q0) per array row.  Each
+    // copy drives only its row's PE(r,0) multiplier instead of one net for all 8 rows
+    // (timing).  They load exactly when q0 does, with the value q0 receives.
+    wire       wh_load = rst_n & ~tile_start &
+                         (cons_w | (wreq_pending & (wcount == 2'd0)));
+    wire [7:0] wh_next = (cons_w & ~(wreq_pending & (wcount == 2'd1))) ? wdata_q1 : rd_wgt;
+    genvar r;
+    generate
+        for (r = 0; r < 8; r = r + 1) begin : g_wedge
+            wire [7:0] wh_q;
+            wire [7:0] wh_d = wh_load ? wh_next : wh_q;
+`ifdef SYNTHESIS
+            // library flops: inferred registers with identical inputs would be merged
+            genvar b;
+            for (b = 0; b < 8; b = b + 1) begin : g_bit
+                (* keep *) sky130_fd_sc_hd__dfxtp_1 u_wh (.CLK(clk), .D(wh_d[b]), .Q(wh_q[b]));
+            end
+`else
+            reg [7:0] wh_r;
+            always @(posedge clk) wh_r <= wh_d;
+            assign wh_q = wh_r;
+            // the copy always equals the queue head while the head is used
+            always @(posedge clk)
+                if (rst_n && run && w_hit && (wh_r !== wdata_q0))
+                    $display("ERROR t=%0t: tile_feeder edge copy %0d = %h, head = %h",
+                             $time, r, wh_r, wdata_q0);
+`endif
+            assign arr_w_in[8*r +: 8] = wh_q;
+        end
+    endgenerate
     assign arr_w_valid = {8{w_pv}};
-    assign arr_w_clr   = {8{w_pv & (whead ? wclr_q1 : wclr_q0)}};
+    assign arr_w_clr   = {8{w_pv & wclr_q0}};
     assign drain_start = ds_r;
+    assign arr_run     = run;
     assign busy        = busy_r;
 
     wire ts_last = (ts == l_q - 5'd1);
+
+    // next-state values of the en terms (same updates as the registers below)
+    wire       adv      = run & en;
+    wire       run_d    = tile_start | (run & ~(adv & rng[7] & ~rng[6]));
+    wire [7:0] rng_d    = tile_start ? 8'h01 :
+                          adv ? {rng[6:0], rng[0] & ~(ts_last & (ph == k_q - 5'd1))} : rng;
+    wire       ts_lo_d  = tile_start ? 1'b1 : adv ? (ts_last | (ts < 5'd6)) : ts_lo;
+    wire [1:0] wcount_d = tile_start ? 2'd0 :
+                          ({wreq_pending, cons_w} == 2'b10) ? wcount + 2'd1 :
+                          ({wreq_pending, cons_w} == 2'b01) ? wcount - 2'd1 : wcount;
+    wire       en_d     = run_d & (&(~rng_d | pv_d)) &
+                          (ts_lo_d | ~rng_d[0] | (wcount_d != 2'd0));
+
+    always @(`ACCEL_RST_SENS) begin
+        if (!rst_n) en_q <= 1'b0;
+        else        en_q <= en_d;
+    end
+
+`ifndef SYNTHESIS
+    // en_q must equal en of the current state, run & (&col_ready) & w_rdy, in every cycle.
+    // Advancing without every input ready is always an error.  tb_edge injects stalls by
+    // forcing en_q to 0 and sets sim_stall_ok, which allows only the other direction.
+    reg sim_stall_ok;
+    initial sim_stall_ok = 1'b0;
+    always @(posedge clk)
+        if (rst_n && (en_q !== (run & (&col_ready) & w_rdy)) &&
+            !(sim_stall_ok && en_q === 1'b0))
+            $display("ERROR t=%0t: tile_feeder en_q=%b but en of the state=%b", $time,
+                     en_q, run & (&col_ready) & w_rdy);
+`endif
 
     always @(`ACCEL_RST_SENS) begin
         if (!rst_n) begin
@@ -251,14 +314,12 @@ module tile_feeder (
     always @(`ACCEL_RST_SENS) begin
         if (!rst_n) begin
             wcount       <= 2'd0;
-            whead        <= 1'b0;
             wreq_pending <= 1'b0;
             waddr        <= 8'd0;
             wkc          <= 5'd0;
             w_first      <= 1'b0;
         end else if (tile_start) begin
             wcount       <= 2'd0;
-            whead        <= 1'b0;
             wreq_pending <= 1'b0;
             k_q     <= cfg_k;
             n_q     <= cfg_n;
@@ -284,11 +345,12 @@ module tile_feeder (
                     wkc   <= wkc - 5'd1;
                 end
             end
-            // Enqueue the one-cycle SRAM response. Simultaneous dequeue and
-            // enqueue is supported, including replacement of the head item.
+            // Two-entry shift queue: the head is always q0 (the array edge is a plain
+            // register, no select mux), q1 is the second item.  The one-cycle SRAM
+            // response is appended; a simultaneous pop and push is supported.
             case ({wreq_pending, cons_w})
-                2'b10: begin
-                    if ((wcount == 2'd0 && !whead) || (wcount == 2'd1 && whead)) begin
+                2'b10: begin                                    // push
+                    if (wcount == 2'd0) begin
                         wdata_q0 <= rd_wgt; wclr_q0 <= wreq_clr;
 `ifndef SYNTHESIS
                         sh_wtag_q0 <= sh_wreq_tag;
@@ -301,26 +363,27 @@ module tile_feeder (
                     end
                     wcount <= wcount + 2'd1;
                 end
-                2'b01: begin
-                    whead <= ~whead;
+                2'b01: begin                                    // pop
+                    wdata_q0 <= wdata_q1; wclr_q0 <= wclr_q1;
+`ifndef SYNTHESIS
+                    sh_wtag_q0 <= sh_wtag_q1;
+`endif
                     wcount <= wcount - 2'd1;
                 end
-                2'b11: begin
-                    // Pop the old head and append the arriving response.
-                    // At occupancy 1 the new item reuses the old tail; at
-                    // occupancy 2 it reuses the slot just popped.
-                    if ((wcount == 2'd1 && whead) || (wcount == 2'd2 && !whead)) begin
+                2'b11: begin                                    // pop and push
+                    if (wcount == 2'd1) begin
                         wdata_q0 <= rd_wgt; wclr_q0 <= wreq_clr;
 `ifndef SYNTHESIS
                         sh_wtag_q0 <= sh_wreq_tag;
 `endif
                     end else begin
-                        wdata_q1 <= rd_wgt; wclr_q1 <= wreq_clr;
+                        wdata_q0 <= wdata_q1; wclr_q0 <= wclr_q1;
+                        wdata_q1 <= rd_wgt;   wclr_q1 <= wreq_clr;
 `ifndef SYNTHESIS
+                        sh_wtag_q0 <= sh_wtag_q1;
                         sh_wtag_q1 <= sh_wreq_tag;
 `endif
                     end
-                    whead <= ~whead;
                 end
                 default: begin end
             endcase
@@ -414,8 +477,9 @@ module tile_feeder (
             assign rq_wx[4*CC +: 4] = rwx;
 
             assign col_ready[CC]   = !rng[CC] || pv;
+            assign pv_d[CC]        = tile_start ? 1'b0 : can_load ? 1'b1 : consumed ? 1'b0 : pv;
             assign arr_p_in[8*CC +: 8] = pin;
-            assign arr_p_valid[CC] = run && !drain_busy && rng[CC] && pv;
+            assign arr_p_valid[CC] = run && rng[CC] && pv;
 
             always @(`ACCEL_RST_SENS) begin
                 if (!rst_n) begin
