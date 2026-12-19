@@ -16,6 +16,11 @@
 //   band is handed to the out_buf reader, every drain of the band must have
 //   been written (drains started minus wr_done pulses = 0).
 //
+// Packed last band: a band of rows <= 4 output rows (O mod 8) runs 2^pk x-segments
+//   of 8 output columns in one tile (pk = 1, 2, 3 for <= 4, 2, 1 rows): tile_ox0
+//   steps by 8 << pk and the band has ceil(O / (8 << pk)) tiles (ntb).  The feeder
+//   and out_buf map column c to row c mod rows of segment c / rows.
+//
 // S6 (overlap band output): out_buf holds two band halves in ping-pong.  When
 //   a band's last tile is written, if the previous band is still streaming out
 //   (out_busy) we wait in BWAIT; otherwise we pulse band_start in BSTART and

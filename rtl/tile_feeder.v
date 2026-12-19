@@ -45,6 +45,25 @@
 // Weights: two-entry elastic queue. kern_mem accepts one read each cycle;
 //   the response is queued so an array stall cannot lose a weight.
 //
+// Packed bands (tile_pk = 1, 2, 3: a band of at most 4, 2 or 1 output rows):
+//   column c computes output row oy0 + (c mod rows) of x-segment c / rows, so a
+//   tile covers 2, 4 or 8 segments of 8 output columns (per-column origin c_ox0).
+//
+// Fast schedule (K >= 8, fast_q): phase 0 is as above (L = K+7 steps); phases
+//   1..K-1 are only the K taps.  The 7 fill pixels of kernel row kr+1 (x = ox0+K+6
+//   .. ox0+K of row oy0+c+kr+1) come from the shadow chain: a second pixel
+//   register per PE, shifted north->south only when the column's shadow lane has a
+//   pixel (arr_s_en).  The last tap of rows 0..K-2 carries a swap flag (arr_w_sw,
+//   moving east with the weights) that loads every pixel register of the column
+//   from its shadow register.  The main lane then streams x = ox0+K-1 .. ox0 only.
+//   Tile: K*K + 14 steps instead of K*(K+7) + 7 (K = 16: 270 instead of 375).
+//   srem[c] = steps before column c's next swap, scnt = shadow items loaded: a step
+//   runs only with a shadow pixel when 7 - scnt = srem (no slack), so the chain is
+//   always complete at the swap and a slow lane only stalls, never deadlocks.
+//   The shadow lane has img_mem's second capture register (rsp_take2/rsp_data2)
+//   and shares the column's request channel: the main lane goes first while it
+//   moves; the shadow lane is urgent only when a step waits for it.
+//
 // tile_start (pulse) latches the job size and starts the tile.
 // busy is one register bit: 1 from the cycle after tile_start through the
 // drain_start pulse (C6).
