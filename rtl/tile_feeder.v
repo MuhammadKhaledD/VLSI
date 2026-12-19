@@ -309,6 +309,9 @@ module tile_feeder (
     // forcing en_q to 0 and sets sim_stall_ok, which allows only the other direction.
     reg sim_stall_ok;
     initial sim_stall_ok = 1'b0;
+    reg sim_n_ok;                        // n_q loaded since the last reset (pxl/pyl checks)
+    initial sim_n_ok = 1'b0;
+    always @(posedge clk) sim_n_ok <= rst_n && (sim_n_ok || tile_start);
     always @(posedge clk)
         if (rst_n && (en_q !== (run & (&col_ready) & w_rdy)) &&
             !(sim_stall_ok && en_q === 1'b0))
@@ -519,7 +522,11 @@ module tile_feeder (
             reg       nv;            // (ry, rwx) is a word still to be read
 
             wire more    = (kr != k_q);
-            wire real_px = (py < {1'b0, n_q}) && (px < {1'b0, n_q});
+            // px < N and py < N are registers (pxl, pyl) kept in step with px and py, so
+            // N's comparators (n_q feeds all 16 lanes) are off the request -> SRAM path
+            reg  pxl;
+            reg  pyl;
+            wire real_px = pyl && pxl;
             wire [1:0] lane = px[1:0];
 
             wire hit     = capv && (cy == py[5:0]) && (cwx == px[5:2]);
@@ -563,7 +570,9 @@ module tile_feeder (
             reg       snv;
 
             wire smore     = fast_q && (skr != k_q - 5'd1);
-            wire sreal     = (spy < {1'b0, n_q}) && (spx < {1'b0, n_q});
+            reg  spxl;               // spx < N, registered like pxl
+            reg  spyl;               // spy < N
+            wire sreal     = spyl && spxl;
             wire [1:0] slane = spx[1:0];
             wire shit      = capv2 && (cy2 == spy[5:0]) && (cwx2 == spx[5:2]);
             wire savail    = smore && (!sreal || shit);
@@ -624,6 +633,40 @@ module tile_feeder (
             assign pv_d[CC]        = tile_start ? 1'b0 : can_load ? 1'b1 : consumed ? 1'b0 : pv;
             assign arr_p_in[8*CC +: 8] = pin;
             assign arr_p_valid[CC] = run && rng[CC] && pv;
+
+            // next px, py, spx, spy (the same updates as the state block below) and the
+            // next N, for the registered compares pxl, pyl, spxl, spyl
+            wire       at_eol = (px == {1'b0, c_ox0});
+            wire [6:0] n_n    = tile_start ? cfg_n : n_q;
+            wire [6:0] px_n   = tile_start ? cpxs_w : !can_load ? px :
+                                at_eol ? (fast_q ? c_pxm : c_pxs) : (px - 7'd1);
+            wire [6:0] py_n   = tile_start ? cy0_w : (can_load && at_eol) ? (py + 7'd1) : py;
+            wire [6:0] spx_n  = tile_start ? cpxs_w : !scan_load ? spx :
+                                s_end ? c_pxs : (spx - 7'd1);
+            wire [6:0] spy_n  = tile_start ? (cy0_w + 7'd1) :
+                                (scan_load && s_end) ? (spy + 7'd1) : spy;
+            always @(`ACCEL_RST_SENS) begin
+                if (!rst_n) begin
+                    pxl  <= 1'b0;
+                    pyl  <= 1'b0;
+                    spxl <= 1'b0;
+                    spyl <= 1'b0;
+                end else begin
+                    pxl  <= (px_n  < n_n);
+                    pyl  <= (py_n  < n_n);
+                    spxl <= (spx_n < n_n);
+                    spyl <= (spy_n < n_n);
+                end
+            end
+`ifndef SYNTHESIS
+            // the registered compares must equal the direct ones in every cycle once N is loaded
+            always @(posedge clk) begin
+                if (rst_n && sim_n_ok &&
+                    ((pxl !== (px < {1'b0, n_q})) || (pyl !== (py < {1'b0, n_q})) ||
+                     (spxl !== (spx < {1'b0, n_q})) || (spyl !== (spy < {1'b0, n_q}))))
+                    $display("ERROR t=%0t: tile_feeder col %0d: registered N compare differs", $time, CC);
+            end
+`endif
 
             always @(`ACCEL_RST_SENS) begin
                 if (!rst_n) begin
