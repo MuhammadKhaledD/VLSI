@@ -56,9 +56,12 @@ module sys_array (
     input  wire [8*`WGT_W-1:0]          w_in,
     input  wire [7:0]                   w_valid,
     input  wire [7:0]                   w_clr,
+    input  wire [7:0]                   w_sw,          // swap (fast schedule), with the weights
     // top edge: one pixel lane per column
     input  wire [8*`PIX_W-1:0]          p_in,
     input  wire [7:0]                   p_valid,
+    input  wire [8*`PIX_W-1:0]          s_in,          // shadow pixel lane per column
+    input  wire [COLS-1:0]          s_en,        // per column: shift the shadow chain
     // drain
     input  wire                         drain_start,
     output wire [`LANES*`ACC_W-1:0]     drain_acc,
@@ -125,21 +128,25 @@ module sys_array (
     wire [ROWS*(COLS+1)*`WGT_W-1:0] wh_d;
     wire [ROWS*(COLS+1)-1:0]        wh_v;
     wire [ROWS*(COLS+1)-1:0]        wh_c;
+    wire [ROWS*(COLS+1)-1:0]        wh_s;
     wire [ROWS*(COLS+1)*`ACC_W-1:0] ah;        // node (r,0) = zero, node (r,c+1) = acc_r of PE(r,c)
     // vertical: node (r,c) = input of PE(r,c); node (ROWS,c) is the south end
     wire [(ROWS+1)*COLS*`PIX_W-1:0] pv_d;
     wire [(ROWS+1)*COLS-1:0]        pv_v;
+    wire [(ROWS+1)*COLS*`PIX_W-1:0] sv_d;      // shadow chain
 
     generate
         for (r = 0; r < ROWS; r = r + 1) begin : g_left
             assign wh_d[(r*(COLS+1))*`WGT_W +: `WGT_W] = w_in[r*`WGT_W +: `WGT_W];
             assign wh_v[r*(COLS+1)]                    = w_valid[r];
             assign wh_c[r*(COLS+1)]                    = w_clr[r];
+            assign wh_s[r*(COLS+1)]                    = w_sw[r];
             assign ah[(r*(COLS+1))*`ACC_W +: `ACC_W]   = {`ACC_W{1'b0}};
         end
         for (c = 0; c < COLS; c = c + 1) begin : g_top
             assign pv_d[c*`PIX_W +: `PIX_W] = p_in[c*`PIX_W +: `PIX_W];
             assign pv_v[c]                  = p_valid[c];
+            assign sv_d[c*`PIX_W +: `PIX_W] = s_in[c*`PIX_W +: `PIX_W];
         end
 
         for (r = 0; r < ROWS; r = r + 1) begin : g_row
@@ -163,15 +170,20 @@ module sys_array (
                     .w_in        (wh_d[(r*(COLS+1)+c)*`WGT_W +: `WGT_W]),
                     .w_valid     (wh_v[r*(COLS+1)+c]),
                     .w_clr       (wh_c[r*(COLS+1)+c]),
+                    .w_sw        (wh_s[r*(COLS+1)+c]),
+                    .s_en        (s_en[c]),
                     .acc_w       (ah[(r*(COLS+1)+c)*`ACC_W +: `ACC_W]),
                     .p_in        (pv_d[(r*COLS+c)*`PIX_W +: `PIX_W]),
                     .p_valid     (pv_v[r*COLS+c]),
+                    .s_in        (sv_d[(r*COLS+c)*`PIX_W +: `PIX_W]),
                     .w_out       (wh_d[(r*(COLS+1)+c+1)*`WGT_W +: `WGT_W]),
                     .w_valid_out (wh_v[r*(COLS+1)+c+1]),
                     .w_clr_out   (wh_c[r*(COLS+1)+c+1]),
+                    .w_sw_out    (wh_s[r*(COLS+1)+c+1]),
                     .acc_r       (ah[(r*(COLS+1)+c+1)*`ACC_W +: `ACC_W]),
                     .p_out       (pv_d[((r+1)*COLS+c)*`PIX_W +: `PIX_W]),
-                    .p_valid_out (pv_v[(r+1)*COLS+c])
+                    .p_valid_out (pv_v[(r+1)*COLS+c]),
+                    .s_out       (sv_d[((r+1)*COLS+c)*`PIX_W +: `PIX_W])
                 );
             end
         end

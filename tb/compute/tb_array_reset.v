@@ -41,6 +41,7 @@ module tb_array_reset;
         .clk(clk), .rst_n(rst_n), .en(en), .run(run),
         .w_in(w_in), .w_valid(w_valid), .w_clr(w_clr),
         .p_in(p_in), .p_valid(p_valid),
+        .w_sw(8'h00), .s_in(64'd0), .s_en(8'h00),   // shadow chain unused (normal schedule)
         .drain_start(drain_start), .drain_acc(drain_acc),
         .drain_valid(drain_valid), .drain_ready(drain_ready),
         .drain_done(drain_done)

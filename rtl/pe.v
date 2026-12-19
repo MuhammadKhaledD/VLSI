@@ -4,6 +4,12 @@
 // Neighbour-to-neighbour data flow, exactly one register per hop:
 //   weights : West -> East   (w_in/w_valid/w_clr  ->  w_out/w_valid_out/w_clr_out)
 //   pixels  : North -> South (p_in/p_valid        ->  p_out/p_valid_out)
+//   shadow  : North -> South (s_in -> s_out): a second pixel chain that holds the
+//             next kernel row's first window while the current row computes
+//   swap    : West -> East with the weights (w_sw -> w_sw_out): on the last tap of a
+//             kernel row the pixel register takes the shadow value (p_out <= s_out),
+//             so the next row starts without refilling the window (fast schedule,
+//             tile_feeder.v)
 //   results : West -> East during the drain (acc_w -> acc_r; acc_r is also the
 //             output that the eastern neighbour sees as its acc_w)
 // No broadcast, no delay FIFOs: the only state is the two pass-through
@@ -38,10 +44,13 @@ module pe (
     input  wire [`WGT_W-1:0]    w_in,
     input  wire                 w_valid,
     input  wire                 w_clr,
+    input  wire                 w_sw,          // load the pixel register from the shadow
     input  wire [`ACC_W-1:0]    acc_w,         // west neighbour's acc_r
     // from North
     input  wire [`PIX_W-1:0]    p_in,
     input  wire                 p_valid,
+    input  wire [`PIX_W-1:0]    s_in,
+    input  wire                 s_en,          // shift the shadow chain this step
     // to East
     // (* keep *): all 8 rows see the same weight stream, so the 512 w_out flops have
     // identical D inputs across rows.  They are distinct registers (the neighbour-only
@@ -49,10 +58,12 @@ module pe (
     (* keep *) output reg  [`WGT_W-1:0]    w_out,
     (* keep *) output reg                  w_valid_out,
     (* keep *) output reg                  w_clr_out,
+    (* keep *) output reg                  w_sw_out,
     output reg  [`ACC_W-1:0]    acc_r,
     // to South
     output reg  [`PIX_W-1:0]    p_out,
-    (* keep *) output reg                  p_valid_out
+    (* keep *) output reg                  p_valid_out,
+    output reg  [`PIX_W-1:0]    s_out
 );
 
     wire [`WGT_W+`PIX_W-1:0] prod = w_in * p_in;      // 16-bit unsigned product
@@ -95,10 +106,12 @@ module pe (
         if (!rst_n) begin
             w_valid_out <= 1'b0;
             w_clr_out   <= 1'b0;
+            w_sw_out    <= 1'b0;
             p_valid_out <= 1'b0;
         end else begin
             w_valid_out <= w_valid;
             w_clr_out   <= w_clr;
+            w_sw_out    <= w_sw;
             p_valid_out <= p_valid;
         end
     end
@@ -106,7 +119,8 @@ module pe (
     // datapath: pass-through registers and accumulator, no reset
     always @(posedge clk) begin
         w_out <= w_in;
-        p_out <= p_in;
+        if (s_en) s_out <= s_in;
+        p_out <= w_sw ? s_out : p_in;
         if (shift)
             acc_r <= acc_w;
         else if (mac)

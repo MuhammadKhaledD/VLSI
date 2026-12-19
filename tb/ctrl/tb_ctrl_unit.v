@@ -31,6 +31,7 @@ module tb_ctrl_unit;
     reg         drain_start;
     wire        tile_start, band_start;
     wire [5:0]  tile_oy0, tile_ox0;
+    wire [1:0]  tile_pk;
     wire [3:0]  band_rows;
 
     wire [31:0] ob_pix_data;
@@ -75,6 +76,7 @@ module tb_ctrl_unit;
         .tile_start  (tile_start),
         .tile_oy0    (tile_oy0),
         .tile_ox0    (tile_ox0),
+        .tile_pk     (tile_pk),
         .band_start  (band_start),
         .band_rows   (band_rows)
     );
@@ -84,6 +86,7 @@ module tb_ctrl_unit;
         .rst_n      (rst_n),
         .drain_start(drain_start),
         .tile_ox0   (tile_ox0),
+        .tile_pk    (tile_pk),
         .wr_data    (ob_wr_data),
         .wr_valid   (ob_wr_valid),
         .wr_done    (ob_wr_done),
@@ -139,10 +142,13 @@ module tb_ctrl_unit;
     // tile_start (not before the previous tile's beats are all written).  Write
     // side: after a random latency of 0..4 cycles, 16 beats in the array's east
     // drain order, with random gaps (array stalls):
-    //   beat b: s = b/2, h = b%2, lane l -> output (oy0 + 7 - s, ox0 + 4*h + l)
+    //   beat b: s = b/2, h = b%2, lane l, array column c = 7 - s ->
+    //     output (oy0 + c mod hh, ox0 + 8 * (c div hh) + 4*h + l), hh = 2^(3-pk)
+    //   (pk = 0: output (oy0 + 7 - s, ox0 + 4*h + l); pk > 0: packed band)
     integer beat_idx, delay_cnt, wlat;
     reg     tile_pend, wr_pend;
     reg [5:0] lat_oy0, lat_ox0, w_oy0, w_ox0;
+    reg [1:0] lat_pk, w_pk;
 
     always @(posedge clk) begin
         cyc = cyc + 1;
@@ -171,6 +177,7 @@ module tb_ctrl_unit;
                 tile_pend <= 1'b1;
                 lat_oy0   <= tile_oy0;
                 lat_ox0   <= tile_ox0;
+                lat_pk    <= tile_pk;
                 delay_cnt <= tile_delay;
             end
 
@@ -187,6 +194,7 @@ module tb_ctrl_unit;
                     wlat        <= {$random(seed)} % 5;
                     w_oy0       <= lat_oy0;
                     w_ox0       <= lat_ox0;
+                    w_pk        <= lat_pk;
                 end
             end
 
@@ -197,14 +205,16 @@ module tb_ctrl_unit;
                     wlat <= wlat - 1;
                 end else if (({$random(seed)} % 100) >= gap_prob) begin
                     begin : mk_beat
-                        integer bs, bh, l, ry, rx;
+                        integer bs, bh, l, ry, rx, ac, hh;
                         reg [31:0] wd;
                         bs = beat_idx / 2;
                         bh = beat_idx % 2;
+                        ac = 7 - bs;
+                        hh = 8 >> w_pk;
                         wd = 32'd0;
                         for (l = 0; l < 4; l = l + 1) begin
-                            ry = w_oy0 + 7 - bs;
-                            rx = w_ox0 + 4 * bh + l;
+                            ry = w_oy0 + (ac % hh);
+                            rx = w_ox0 + 8 * (ac / hh) + 4 * bh + l;
                             if (ry < cur_o && rx < cur_o)
                                 wd[8*l +: 8] = grid[ry * cur_o + rx];
                             else

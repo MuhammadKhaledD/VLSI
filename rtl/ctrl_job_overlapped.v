@@ -66,6 +66,7 @@ module ctrl_job (
     output wire                 tile_start,
     output wire [5:0]           tile_oy0,
     output wire [5:0]           tile_ox0,
+    output wire [1:0]           tile_pk,       // packed band: 2^pk segments per tile
     output wire                 band_start,
     output wire [3:0]           band_rows
 );
@@ -87,6 +88,18 @@ module ctrl_job (
     wire [3:0] nt     = job_o[5:3] + {3'b000, (job_o[2:0] != 3'b000)}; // ceil(O/8), 1..8
     wire [7:0] o_rem  = {2'b00, job_o} - {1'b0, ty, 3'b000};          // rows left from this band
     wire [3:0] rows_w = (o_rem >= 8'd8) ? 4'd8 : o_rem[3:0];
+
+    // Packed band: a band of 1, 2 or 3..4 output rows (the last band when O mod 8 is
+    // 1..4) runs 2^pk segments of 8 output columns per tile, one array column per
+    // (row, segment) pair (tile_feeder.v, out_buf.v).  The band then needs
+    // ceil(O / 2^(3+pk)) tiles instead of ceil(O/8); tile x origins step by 8 * 2^pk.
+    wire [1:0] pk_w = (rows_w == 4'd1) ? 2'd3 :
+                      (rows_w == 4'd2) ? 2'd2 :
+                      (rows_w <= 4'd4) ? 2'd1 : 2'd0;
+    wire [3:0] ntb  = (pk_w == 2'd0) ? nt :
+                      (pk_w == 2'd1) ? {2'b00, job_o[5:4]} + {3'b000, (job_o[3:0] != 4'd0)} :
+                      (pk_w == 2'd2) ? {3'b000, job_o[5]}  + {3'b000, (job_o[4:0] != 5'd0)} :
+                                       4'd1;
 
     // S5 per-band image row readiness: column 7 reads up to oy0 + K + 6, so
     // rows_avail >= min(N, oy0 + K + 7) guarantees all rows for the band exist.
@@ -115,7 +128,8 @@ module ctrl_job (
     assign tile_start = (st == S_TSTART);
     assign band_start = (st == S_BSTART);
     assign tile_oy0   = cur_oy0;
-    assign tile_ox0   = {tx[2:0], 3'b000};
+    assign tile_ox0   = {tx[2:0], 3'b000} << pk_w;
+    assign tile_pk    = pk_w;
     assign band_rows  = rows_q;
 
     always @(`ACCEL_RST_SENS) begin
@@ -152,7 +166,7 @@ module ctrl_job (
                 end
                 S_TWAIT: begin
                     if (drain_start) begin
-                        if (tx == nt - 4'd1) begin
+                        if (tx == ntb - 4'd1) begin
                             st <= S_TLAST;
                         end else begin
                             tx <= tx + 4'd1;

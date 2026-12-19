@@ -67,9 +67,11 @@ module img_mem (
     input  wire [8*4-1:0]       rq_wx,           // word index in row, 4 b per channel
     input  wire [7:0]           rq_urgent,       // demand read: wins the bank over speculative ones
     input  wire [7:0]           rsp_take,        // capture enable of the channel's capture register
+    input  wire [7:0]           rsp_take2,       // capture enable of the second (shadow lane) register
     output wire [7:0]           rq_ready,
     output wire [7:0]           rsp_valid,
     output wire [8*`WORD_W-1:0] rsp_data,
+    output wire [8*`WORD_W-1:0] rsp_data2,
     // status and S2 hooks
     output wire [`N_W-1:0]      rows_avail,
     input  wire                 row_release,     // ignored in S1
@@ -422,6 +424,7 @@ module img_mem (
             wire        sel2 = hq_v0 && (hq_c0 == i);
             wire        sel3 = hq_v1 && (hq_c1 == i);
             reg  [31:0] cap_r;
+            reg  [31:0] cap2_r;          // second capture register: the feeder's shadow lane
             reg         rv_r;
 
             assign rq_ready[i] = f_b0[i] | f_b1[i] | (loaded_r & (s_b0[i] | s_b1[i]));
@@ -433,12 +436,18 @@ module img_mem (
                     cap_r <= ({32{sel0}} & dout1_0) | ({32{sel1}} & dout1_1) |
                              ({32{sel2}} & dout0_0) | ({32{sel3}} & dout0_1);
             end
+            always @(posedge clk) begin
+                if ((sel0 | sel1 | sel2 | sel3) & rsp_take2[i])
+                    cap2_r <= ({32{sel0}} & dout1_0) | ({32{sel1}} & dout1_1) |
+                              ({32{sel2}} & dout0_0) | ({32{sel3}} & dout0_1);
+            end
             always @(`ACCEL_RST_SENS) begin
                 if (!rst_n) rv_r <= 1'b0;
                 else        rv_r <= (sel0 | sel1 | sel2 | sel3) & rsp_take[i];
             end
 
             assign rsp_data[32*i +: 32] = cap_r;
+            assign rsp_data2[32*i +: 32] = cap2_r;
             assign rsp_valid[i]         = rv_r;
         end
     endgenerate

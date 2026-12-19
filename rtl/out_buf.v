@@ -46,6 +46,7 @@ module out_buf (
     // tile write side
     input  wire                 drain_start,     // a tile's drain starts (latch its ox0)
     input  wire [5:0]           tile_ox0,        // 8 * tile column (0..56)
+    input  wire [1:0]           tile_pk,         // packed band (ctrl_job.v), 0 = normal
     input  wire [`WORD_W-1:0]   wr_data,         // 4 pixels from rescale
     input  wire                 wr_valid,
     output wire                 wr_done,
@@ -63,6 +64,7 @@ module out_buf (
     // ---- write side ----------------------------------------------------------------
     reg [3:0] bc;                 // beat of the current tile (0..15)
     reg [2:0] tx_q;               // tile column (ox0 / 8)
+    reg [1:0] pk_q;               // tile packing
     reg       wr_done_r;
     reg       wr_bank;
     reg       rd_bank;
@@ -82,10 +84,24 @@ module out_buf (
         end
     end
     always @(posedge clk) begin
-        if (drain_start) tx_q <= tile_ox0[5:3];
+        if (drain_start) begin
+            tx_q <= tile_ox0[5:3];
+            pk_q <= tile_pk;
+        end
     end
 
     assign wr_done = wr_done_r;
+
+    // beat b = 2s + h comes from array column wc = 7 - s.  Normal tile: output row wc,
+    // word tx*2 + h.  Packed tile (pk > 0, h' = 2^(3-pk)): output row wc mod h' of the
+    // segment wc div h', word (tx + seg)*2 + h (tx is a multiple of 2^pk, so | = +).
+    wire [2:0] wc   = ~bc[3:1];
+    wire [2:0] wro  = (pk_q == 2'd0) ? wc :
+                      (pk_q == 2'd1) ? {1'b0, wc[1:0]} :
+                      (pk_q == 2'd2) ? {2'b00, wc[0]} : 3'd0;
+    wire [2:0] wseg = (pk_q == 2'd0) ? 3'd0 :
+                      (pk_q == 2'd1) ? {2'b00, wc[2]} :
+                      (pk_q == 2'd2) ? {1'b0, wc[2:1]} : wc;
 
     // ---- read side -----------------------------------------------------------------------
     reg        rd_act;
@@ -118,7 +134,7 @@ module out_buf (
         .csb0   (~wr_valid),
         .web0   (1'b0),
         .wmask0 (4'hF),
-        .addr0  ({wr_bank, ~bc[3:1], tx_q, bc[0]}),
+        .addr0  ({wr_bank, wro, tx_q | wseg, bc[0]}),
         .din0   (wr_data),
         .dout0  (),
         .clk1   (clk),

@@ -59,6 +59,7 @@ module tile_feeder (
     input  wire                 tile_start,
     input  wire [5:0]           tile_oy0,
     input  wire [5:0]           tile_ox0,
+    input  wire [1:0]           tile_pk,         // packed band (ctrl_job.v), 0 = normal
     input  wire [`N_W-1:0]      cfg_n,
     input  wire [`K_W-1:0]      cfg_k,
     // kern_mem read port
@@ -71,15 +72,20 @@ module tile_feeder (
     output wire [8*4-1:0]       rq_wx,
     output wire [7:0]           rq_urgent,
     output wire [7:0]           rsp_take,
+    output wire [7:0]           rsp_take2,       // capture enable of the shadow lane's register
     input  wire [7:0]           rq_ready,
     input  wire [8*`WORD_W-1:0] rsp_data,
+    input  wire [8*`WORD_W-1:0] rsp_data2,
     // sys_array edges
     output wire                 arr_en,
     output wire [8*`WGT_W-1:0]  arr_w_in,
     output wire [7:0]           arr_w_valid,
     output wire [7:0]           arr_w_clr,
+    output wire [7:0]           arr_w_sw,
     output wire [8*`PIX_W-1:0]  arr_p_in,
     output wire [7:0]           arr_p_valid,
+    output wire [8*`PIX_W-1:0]  arr_s_in,
+    output wire [7:0]           arr_s_en,
     output wire                 drain_start,
     output wire                 arr_run,         // a tile is being fed (sys_array drain pacing)
     output wire                 busy
@@ -94,14 +100,17 @@ module tile_feeder (
     reg        busy_r;
     reg [4:0]  l_q;              // L = K + 7
     reg [6:0]  n_q;
-    reg [5:0]  oy0_q, ox0_q;
     reg        ds_r;
+    reg        fast_q;           // fast schedule (K >= 8): kernel rows 1.. need no window fill
+    reg  [8*5-1:0] srem;         // fast schedule, per column: steps before its next swap (31: none)
+    wire [8*3-1:0] scnt_d;       // next value of each column's shadow item count
 
     // ---- weight engine -----------------------------------------------------------------
     reg [7:0]  wdata_q0, wdata_q1;
     reg        wclr_q0, wclr_q1;
+    reg        wsw_q0, wsw_q1;
     reg [1:0]  wcount;
-    reg        wreq_pending, wreq_clr;
+    reg        wreq_pending, wreq_clr, wreq_sw;
     reg [7:0]  waddr;            // kernel index of the next real weight to read
     reg [4:0]  wkc;              // its tap column
     reg [8:0]  w_left;           // real weights still to read
@@ -110,13 +119,8 @@ module tile_feeder (
 
     wire [7:0] col_ready;
     wire [7:0] pv_d;             // next value of each column's pin-valid bit
+    wire [7:0] spv_d;            // next value of each column's shadow-pin-valid bit
 
-    // tile constants, computed from the tile_start inputs
-    wire [6:0] pxs_w = {1'b0, tile_ox0} + {2'b00, cfg_k} + 7'd6;   // first column of a row: ox0+L-1
-    wire [6:0] lc_w  = (pxs_w < cfg_n) ? pxs_w : (cfg_n - 7'd1);    // first real column
-    reg  [6:0] pxs_q;
-    reg  [3:0] fcw_q;            // word of the first real column
-    reg  [6:0] ybase_q;          // oy0 + K - 1
 
     // ------------------------------------------------------------------
     // Simulation-only checks and stall counters
@@ -175,9 +179,10 @@ module tile_feeder (
                     $display("ERROR t=%0t: tile_feeder weight tag %0d at t=%0d", $time,
                              sh_wtag_q0, sh_t);
                 // the virtual-cycle / window state matches the shadow t
-                if (run && (virt !== ((sh_t % l_q) < 7 || sh_t >= k_q * l_q)))
+                if (run && (virt !== (fast_q ? (sh_t < 7 || sh_t >= k_q * k_q + 7)
+                                             : ((sh_t % l_q) < 7 || sh_t >= k_q * l_q))))
                     $display("ERROR t=%0t: tile_feeder virt state wrong at t=%0d", $time, sh_t);
-                if (run && (rng[0] !== (sh_t < k_q * l_q)))
+                if (run && (rng[0] !== (fast_q ? (sh_t < k_q * k_q + 7) : (sh_t < k_q * l_q))))
                     $display("ERROR t=%0t: tile_feeder window state wrong at t=%0d", $time, sh_t);
             end
         end
@@ -235,22 +240,43 @@ module tile_feeder (
     endgenerate
     assign arr_w_valid = {8{w_pv}};
     assign arr_w_clr   = {8{w_pv & wclr_q0}};
+    assign arr_w_sw    = {8{w_pv & wsw_q0}};
     assign drain_start = ds_r;
     assign arr_run     = run;
     assign busy        = busy_r;
 
-    wire ts_last = (ts == l_q - 5'd1);
+    // Phase length: L = K + 7 in the normal schedule and in phase 0 of the fast one;
+    // K in phases 1.. of the fast schedule, whose window comes from the shadow chain.
+    wire ts_last = (fast_q && (ph != 5'd0)) ? (ts == k_q - 5'd1) : (ts == l_q - 5'd1);
+    // the next cycle is a window-fill cycle (no weight): ts < 7 in a phase with fill
+    wire ts_lo_n = ts_last ? ~fast_q : ((ts < 5'd6) & (~fast_q | (ph == 5'd0)));
+    // Steps before column 0's next swap (last tap of phases 0..K-2, fast schedule), for
+    // the next step; column c follows c steps later (srem shifts east).  A column shifts
+    // the 7 items of its next kernel row into the shadow chain on any steps before its
+    // swap (s_en); once the items still missing equal the steps left, a step runs only
+    // with a shadow item (no slack), so the chain is always full at the swap.
+    wire [4:0] ts_n    = ts_last ? 5'd0 : ts + 5'd1;
+    wire [4:0] ph_n    = ts_last ? ph + 5'd1 : ph;
+    wire [4:0] last_n  = (fast_q && (ph_n != 5'd0)) ? (k_q - 5'd1) : (l_q - 5'd1);
+    wire       sw_ph_n = fast_q & (ph_n < k_q - 5'd1);
+    wire [4:0] rem0_n  = sw_ph_n ? (last_n - ts_n) : 5'd31;
+    // tile start: column c swaps first at step L-1+c
+    wire       fast_n  = (cfg_k >= 5'd8);
+    wire [8*5-1:0] srem_init = fast_n ? {cfg_k + 5'd13, cfg_k + 5'd12, cfg_k + 5'd11, cfg_k + 5'd10,
+                                         cfg_k + 5'd9,  cfg_k + 5'd8,  cfg_k + 5'd7,  cfg_k + 5'd6} : {8{5'd31}};
 
     // next-state values of the en terms (same updates as the registers below)
     wire       adv      = run & en;
     wire       run_d    = tile_start | (run & ~(adv & rng[7] & ~rng[6]));
     wire [7:0] rng_d    = tile_start ? 8'h01 :
                           adv ? {rng[6:0], rng[0] & ~(ts_last & (ph == k_q - 5'd1))} : rng;
-    wire       ts_lo_d  = tile_start ? 1'b1 : adv ? (ts_last | (ts < 5'd6)) : ts_lo;
+    wire       ts_lo_d  = tile_start ? 1'b1 : adv ? ts_lo_n : ts_lo;
+    wire [8*5-1:0] srem_d = tile_start ? srem_init : adv ? {srem[7*5-1:0], rem0_n} : srem;
+    wire [7:0] sok_d;            // per column: the next step may run (shadow slack or item)
     wire [1:0] wcount_d = tile_start ? 2'd0 :
                           ({wreq_pending, cons_w} == 2'b10) ? wcount + 2'd1 :
                           ({wreq_pending, cons_w} == 2'b01) ? wcount - 2'd1 : wcount;
-    wire       en_d     = run_d & (&(~rng_d | pv_d)) &
+    wire       en_d     = run_d & (&((~rng_d | pv_d) & sok_d)) &
                           (ts_lo_d | ~rng_d[0] | (wcount_d != 2'd0));
 
     always @(`ACCEL_RST_SENS) begin
@@ -278,6 +304,7 @@ module tile_feeder (
             ts_lo  <= 1'b0;
             ph     <= 5'd0;
             rng    <= 8'd0;
+            srem   <= {8{5'd31}};
             busy_r <= 1'b0;
             ds_r   <= 1'b0;
             w_left <= 9'd0;
@@ -289,13 +316,15 @@ module tile_feeder (
                 ts_lo  <= 1'b1;
                 ph     <= 5'd0;
                 rng    <= 8'h01;
+                srem   <= srem_init;
                 busy_r <= 1'b1;
                 w_left <= cfg_k * cfg_k;
             end else begin
                 if (ds_r) busy_r <= 1'b0;
                 if (run && en) begin
                     ts    <= ts_last ? 5'd0 : ts + 5'd1;
-                    ts_lo <= ts_last | (ts < 5'd6);
+                    ts_lo <= ts_lo_n;
+                    srem  <= {srem[7*5-1:0], rem0_n};
                     if (ts_last) ph <= ph + 5'd1;
                     // window of column 0 closes after t = KL-1 (last tap, last phase)
                     rng   <= {rng[6:0], rng[0] & ~(ts_last & (ph == k_q - 5'd1))};
@@ -324,11 +353,7 @@ module tile_feeder (
             k_q     <= cfg_k;
             n_q     <= cfg_n;
             l_q     <= cfg_k + 5'd7;
-            oy0_q   <= tile_oy0;
-            ox0_q   <= tile_ox0;
-            pxs_q   <= pxs_w;
-            fcw_q   <= lc_w[5:2];
-            ybase_q <= {1'b0, tile_oy0} + {2'b00, cfg_k} - 7'd1;
+            fast_q  <= (cfg_k >= 5'd8);
             waddr   <= {3'b000, cfg_k} - 8'd1;
             wkc     <= cfg_k - 5'd1;
             w_first <= 1'b1;
@@ -336,6 +361,8 @@ module tile_feeder (
             wreq_pending <= w_issue;
             if (w_issue) begin
                 wreq_clr <= w_first;
+                // swap with the last tap (kc = 0) of every kernel row but the last
+                wreq_sw  <= fast_q & (wkc == 5'd0) & (w_left > {4'd0, k_q});
                 w_first <= 1'b0;
                 if (wkc == 5'd0) begin
                     waddr <= waddr + {2'b00, k_q, 1'b0} - 8'd1; // + 2K - 1
@@ -351,12 +378,12 @@ module tile_feeder (
             case ({wreq_pending, cons_w})
                 2'b10: begin                                    // push
                     if (wcount == 2'd0) begin
-                        wdata_q0 <= rd_wgt; wclr_q0 <= wreq_clr;
+                        wdata_q0 <= rd_wgt; wclr_q0 <= wreq_clr; wsw_q0 <= wreq_sw;
 `ifndef SYNTHESIS
                         sh_wtag_q0 <= sh_wreq_tag;
 `endif
                     end else begin
-                        wdata_q1 <= rd_wgt; wclr_q1 <= wreq_clr;
+                        wdata_q1 <= rd_wgt; wclr_q1 <= wreq_clr; wsw_q1 <= wreq_sw;
 `ifndef SYNTHESIS
                         sh_wtag_q1 <= sh_wreq_tag;
 `endif
@@ -364,7 +391,7 @@ module tile_feeder (
                     wcount <= wcount + 2'd1;
                 end
                 2'b01: begin                                    // pop
-                    wdata_q0 <= wdata_q1; wclr_q0 <= wclr_q1;
+                    wdata_q0 <= wdata_q1; wclr_q0 <= wclr_q1; wsw_q0 <= wsw_q1;
 `ifndef SYNTHESIS
                     sh_wtag_q0 <= sh_wtag_q1;
 `endif
@@ -372,13 +399,13 @@ module tile_feeder (
                 end
                 2'b11: begin                                    // pop and push
                     if (wcount == 2'd1) begin
-                        wdata_q0 <= rd_wgt; wclr_q0 <= wreq_clr;
+                        wdata_q0 <= rd_wgt; wclr_q0 <= wreq_clr; wsw_q0 <= wreq_sw;
 `ifndef SYNTHESIS
                         sh_wtag_q0 <= sh_wreq_tag;
 `endif
                     end else begin
-                        wdata_q0 <= wdata_q1; wclr_q0 <= wclr_q1;
-                        wdata_q1 <= rd_wgt;   wclr_q1 <= wreq_clr;
+                        wdata_q0 <= wdata_q1; wclr_q0 <= wclr_q1; wsw_q0 <= wsw_q1;
+                        wdata_q1 <= rd_wgt;   wclr_q1 <= wreq_clr; wsw_q1 <= wreq_sw;
 `ifndef SYNTHESIS
                         sh_wtag_q0 <= sh_wtag_q1;
                         sh_wtag_q1 <= sh_wreq_tag;
@@ -396,7 +423,7 @@ module tile_feeder (
         if (tile_start) sh_wl_t <= 9'd7;
         else if (w_issue) begin
             sh_wreq_tag <= sh_wl_t;
-            if (wkc == 5'd0) sh_wl_t <= sh_wl_t + 9'd8;
+            if (wkc == 5'd0 && !fast_q) sh_wl_t <= sh_wl_t + 9'd8;
             else             sh_wl_t <= sh_wl_t + 9'd1;
         end
     end
@@ -426,6 +453,35 @@ module tile_feeder (
     generate
         for (c = 0; c < 8; c = c + 1) begin : g_col
             localparam [2:0] CC = c;
+
+            // Column geometry.  tile_pk = 0: output row oy0 + c, output columns ox0 .. ox0+7.
+            // Packed band (tile_pk = pk > 0, at most 4 output rows): with h = 2^(3-pk) the
+            // column takes output row oy0 + (c mod h) and the segment c div h, i.e. output
+            // columns ox0 + 8*(c div h) .. +7 (ox0 is then a multiple of 8 * 2^pk, so the
+            // segment number fits in the low bits of ox0 / 8).  The weights and the schedule
+            // are the same in both cases; only this column's image addresses change.
+            wire [2:0] seg_w  = (tile_pk == 2'd0) ? 3'd0 :
+                                (tile_pk == 2'd1) ? {2'b00, CC[2]} :
+                                (tile_pk == 2'd2) ? {1'b0, CC[2:1]} : CC;
+            wire [2:0] rof_w  = (tile_pk == 2'd0) ? CC :
+                                (tile_pk == 2'd1) ? {1'b0, CC[1:0]} :
+                                (tile_pk == 2'd2) ? {2'b00, CC[0]} : 3'd0;
+            wire [5:0] cox0_w = {tile_ox0[5:3] | seg_w, 3'b000};              // the column's ox0
+            wire [6:0] cpxs_w = {1'b0, cox0_w} + {2'b00, cfg_k} + 7'd6;        // first item: ox0+L-1
+            wire [6:0] clc_w  = (cpxs_w < cfg_n) ? cpxs_w : (cfg_n - 7'd1);    // first real column
+            wire [6:0] cy0_w  = {1'b0, tile_oy0} + {4'd0, rof_w};              // first row
+            reg  [5:0] c_ox0;
+            reg  [6:0] c_pxs;
+            reg  [3:0] c_fcw;        // word of the first real column
+            reg  [6:0] c_ylim;       // last row of the window, y0 + K - 1
+            // fast schedule: main-lane rows 1.. start at ox0+K-1; shadow items ox0+K+6..ox0+K
+            wire [6:0] cpxm_w = {1'b0, cox0_w} + {2'b00, cfg_k} - 7'd1;
+            wire [6:0] clcm_w = (cpxm_w < cfg_n) ? cpxm_w : (cfg_n - 7'd1);
+            wire [6:0] csxe_w = {1'b0, cox0_w} + {2'b00, cfg_k};
+            reg  [6:0] c_pxm;
+            reg  [3:0] c_fcwm;       // word of the first real column of main rows 1..
+            reg  [6:0] c_sxe;        // last shadow item of a row
+            reg  [3:0] c_swe;        // its word (last word of the shadow chain in a row)
 
             // stream position
             reg [6:0] px;            // column of the next item
@@ -461,22 +517,91 @@ module tile_feeder (
             wire take = infl && (!capv || ld0);
 
             // successor of (ry, rwx)
-            wire       same   = (rwx != ox0_q[5:2]);
+            wire       same   = (rwx != c_ox0[5:2]);
             wire [6:0] nrow   = {1'b0, ry} + 7'd1;
-            wire       row_ok = (nrow < {1'b0, n_q}) && ({1'b0, ry} < ybase_q + {4'd0, CC});
+            wire       row_ok = (nrow < {1'b0, n_q}) && ({1'b0, ry} < c_ylim);
 
             wire [7:0] lbyte_w = (lane == 2'd0) ? rsp_data[32*CC      +: 8] :
                                  (lane == 2'd1) ? rsp_data[32*CC + 8  +: 8] :
                                  (lane == 2'd2) ? rsp_data[32*CC + 16 +: 8] :
                                                   rsp_data[32*CC + 24 +: 8];
 
-            assign rq_valid[CC]    = run && nv && !(infl && take) && (!capv || spec);
-            assign rq_urgent[CC]   = !capv;
-            assign rsp_take[CC]    = take;
-            assign rq_y[6*CC +: 6] = ry;
-            assign rq_wx[4*CC +: 4] = rwx;
+            // ---- shadow lane (fast schedule): items 0..6 (columns ox0+K+6 .. ox0+K) of the
+            // rows y0+1 .. y0+K-1, one row per phase, consumed in the column's shadow window.
+            // Same word chain scheme as the main lane, with img_mem's second capture register
+            // (rsp_data2); a word ends on lane 0 or on the row's last shadow item.
+            reg [6:0] spx;
+            reg [6:0] spy;
+            reg [4:0] skr;           // shadow rows loaded
+            reg       spv;
+            reg [7:0] spin;
+            reg       capv2;
+            reg       infl2;
+            reg [5:0] cy2;
+            reg [3:0] cwx2;
+            reg [5:0] sry;
+            reg [3:0] srwx;
+            reg       snv;
 
-            assign col_ready[CC]   = !rng[CC] || pv;
+            wire smore     = fast_q && (skr != k_q - 5'd1);
+            wire sreal     = (spy < {1'b0, n_q}) && (spx < {1'b0, n_q});
+            wire [1:0] slane = spx[1:0];
+            wire shit      = capv2 && (cy2 == spy[5:0]) && (cwx2 == spx[5:2]);
+            wire savail    = smore && (!sreal || shit);
+            reg  [2:0] scnt;         // items of the next kernel row in the shadow chain
+            wire [4:0] remc  = srem[5*CC +: 5];
+            wire swn_c     = (remc == 5'd0);            // this step is the column's swap
+            wire s_shift   = spv && ((scnt != 3'd7) || swn_c);
+            wire sconsumed = en && s_shift;
+            wire [2:0] scnt_n = swn_c ? {2'b00, s_shift} : (scnt + {2'b00, s_shift});
+            assign scnt_d[3*CC +: 3] = tile_start ? 3'd0 : adv ? scnt_n : scnt;
+            // no slack at the next step: items missing (7 - count) = steps left
+            wire [4:0] remc_d = srem_d[5*CC +: 5];
+            wire [4:0] need_d = 5'd7 - {2'b00, scnt_d[3*CC +: 3]};
+            wire       zs_d   = (remc_d != 5'd0) && (need_d >= remc_d);
+            wire [4:0] need   = 5'd7 - {2'b00, scnt};
+            wire       zs     = (remc != 5'd0) && (need >= remc);
+            assign sok_d[CC] = !zs_d || spv_d[CC];
+            assign arr_s_en[CC] = en && s_shift;
+            always @(posedge clk) begin
+                if (!rst_n) scnt <= 3'd0;
+                else        scnt <= scnt_d[3*CC +: 3];
+            end
+            wire scan_load = run && savail && (!spv || sconsumed);
+            wire sreal_hit = smore && sreal && shit;
+            wire s_end     = (spx == c_sxe);
+            wire SL0  = sreal_hit && ((slane == 2'd0) || s_end);              // last byte of the word
+            wire SL1  = sreal_hit && !SL0 && ((slane == 2'd1) || (spx == c_sxe + 7'd1));
+            wire sld0 = scan_load && SL0;
+            wire sspec = SL0 || (SL1 && scan_load);
+            wire stake = infl2 && (!capv2 || sld0);
+            wire       ssame   = (srwx != c_swe);
+            wire [6:0] snrow   = {1'b0, sry} + 7'd1;
+            wire       srow_ok = (snrow < {1'b0, n_q}) && ({1'b0, sry} < c_ylim);
+            wire [7:0] sbyte_w = (slane == 2'd0) ? rsp_data2[32*CC      +: 8] :
+                                 (slane == 2'd1) ? rsp_data2[32*CC + 8  +: 8] :
+                                 (slane == 2'd2) ? rsp_data2[32*CC + 16 +: 8] :
+                                                   rsp_data2[32*CC + 24 +: 8];
+
+            // one img_mem channel per column: the main lane unless only the shadow lane
+            // wants a word, or the shadow lane's is urgent and the main lane's is not
+            wire want_m = run && nv && !(infl && take) && (!capv || spec);
+            wire want_s = run && snv && !(infl2 && stake) && (!capv2 || sspec);
+            // the main lane goes first while it moves (no slack), the shadow lane when the
+            // main lane is held (its word would be dropped)
+            wire pick_s = want_s && (!want_m || (capv && !can_load));
+            assign rq_valid[CC]    = want_m || want_s;
+            // fast schedule: a moving main lane needs its word within two cycles, the shadow
+            // lane has the rest of the phase and is urgent only when its swap waits for it
+            assign rq_urgent[CC]   = pick_s ? (zs && !capv2) : (!capv || (fast_q && can_load));
+            assign rsp_take[CC]    = take;
+            assign rsp_take2[CC]   = stake;
+            assign rq_y[6*CC +: 6] = pick_s ? sry : ry;
+            assign rq_wx[4*CC +: 4] = pick_s ? srwx : rwx;
+
+            assign col_ready[CC]   = (!rng[CC] || pv) && (!zs || spv);
+            assign spv_d[CC]       = tile_start ? 1'b0 : scan_load ? 1'b1 : sconsumed ? 1'b0 : spv;
+            assign arr_s_in[8*CC +: 8] = spin;
             assign pv_d[CC]        = tile_start ? 1'b0 : can_load ? 1'b1 : consumed ? 1'b0 : pv;
             assign arr_p_in[8*CC +: 8] = pin;
             assign arr_p_valid[CC] = run && rng[CC] && pv;
@@ -494,25 +619,48 @@ module tile_feeder (
                     ry   <= 6'd0;
                     rwx  <= 4'd0;
                     nv   <= 1'b0;
+                    spx  <= 7'd0;
+                    spy  <= 7'd0;
+                    skr  <= 5'd0;
+                    spv  <= 1'b0;
+                    capv2 <= 1'b0;
+                    infl2 <= 1'b0;
+                    cy2  <= 6'd0;
+                    cwx2 <= 4'd0;
+                    sry  <= 6'd0;
+                    srwx <= 4'd0;
+                    snv  <= 1'b0;
                 end else if (tile_start) begin
-                    px   <= pxs_w;
-                    py   <= {1'b0, tile_oy0} + {4'd0, CC};
+                    px   <= cpxs_w;
+                    py   <= cy0_w;
                     kr   <= 5'd0;
                     pv   <= 1'b0;
                     capv <= 1'b0;
                     infl <= 1'b0;
-                    ry   <= tile_oy0 + {3'd0, CC};
-                    rwx  <= lc_w[5:2];
-                    nv   <= ({1'b0, tile_oy0} + {4'd0, CC}) < {1'b0, cfg_n};
+                    ry   <= cy0_w[5:0];
+                    rwx  <= clc_w[5:2];
+                    // no real pixel at all: row or segment outside the image
+                    nv   <= (cy0_w < cfg_n) && ({1'b0, cox0_w} < cfg_n);
+                    spx  <= cpxs_w;
+                    spy  <= cy0_w + 7'd1;
+                    skr  <= 5'd0;
+                    spv  <= 1'b0;
+                    capv2 <= 1'b0;
+                    infl2 <= 1'b0;
+                    sry  <= cy0_w[5:0] + 6'd1;
+                    srwx <= clc_w[5:2];
+                    // shadow lane: fast schedule and a real pixel in rows y0+1.., columns ox0+K..
+                    snv  <= (cfg_k >= 5'd8) && ((cy0_w + 7'd1) < cfg_n) && (csxe_w < cfg_n);
                 end else begin
-                    infl <= rq_valid[CC] && rq_ready[CC];
+                    infl  <= rq_valid[CC] && rq_ready[CC] && !pick_s;
+                    infl2 <= rq_valid[CC] && rq_ready[CC] && pick_s;
 
                     if (take) begin
                         capv <= 1'b1;
                         cy   <= ry;
                         cwx  <= rwx;
                         ry   <= same ? ry : nrow[5:0];
-                        rwx  <= same ? (rwx - 4'd1) : fcw_q;
+                        rwx  <= same ? (rwx - 4'd1) : (fast_q ? c_fcwm : c_fcw);
                         nv   <= same || row_ok;
                     end else if (ld0) begin
                         capv <= 1'b0;
@@ -520,8 +668,8 @@ module tile_feeder (
 
                     if (can_load) begin
                         pv <= 1'b1;
-                        if (px == {1'b0, ox0_q}) begin     // last item of the row
-                            px <= pxs_q;
+                        if (px == {1'b0, c_ox0}) begin     // last item of the row
+                            px <= fast_q ? c_pxm : c_pxs;
                             py <= py + 7'd1;
                             kr <= kr + 5'd1;
                         end else begin
@@ -530,6 +678,44 @@ module tile_feeder (
                     end else if (consumed) begin
                         pv <= 1'b0;
                     end
+
+                    // shadow lane
+                    if (stake) begin
+                        capv2 <= 1'b1;
+                        cy2   <= sry;
+                        cwx2  <= srwx;
+                        sry   <= ssame ? sry : snrow[5:0];
+                        srwx  <= ssame ? (srwx - 4'd1) : c_fcw;
+                        snv   <= ssame || srow_ok;
+                    end else if (sld0) begin
+                        capv2 <= 1'b0;
+                    end
+                    if (scan_load) begin
+                        spv <= 1'b1;
+                        if (s_end) begin                    // last shadow item of the row
+                            spx <= c_pxs;
+                            spy <= spy + 7'd1;
+                            skr <= skr + 5'd1;
+                        end else begin
+                            spx <= spx - 7'd1;
+                        end
+                    end else if (sconsumed) begin
+                        spv <= 1'b0;
+                    end
+                end
+            end
+
+            // column geometry: data only, loaded with the tile
+            always @(posedge clk) begin
+                if (tile_start) begin
+                    c_ox0  <= cox0_w;
+                    c_pxs  <= cpxs_w;
+                    c_fcw  <= clc_w[5:2];
+                    c_ylim <= cy0_w + {2'b00, cfg_k} - 7'd1;
+                    c_pxm  <= cpxm_w;
+                    c_fcwm <= clcm_w[5:2];
+                    c_sxe  <= csxe_w;
+                    c_swe  <= csxe_w[5:2];
                 end
             end
 
@@ -537,6 +723,12 @@ module tile_feeder (
             always @(posedge clk) begin
                 if (rst_n && !tile_start && can_load)
                     pin <= real_px ? lbyte_w : 8'd0;
+            end
+            // shadow pin: data only (the shadow chain samples it on every array step; only
+            // the values in the shadow window reach a pixel register)
+            always @(posedge clk) begin
+                if (rst_n && !tile_start && scan_load)
+                    spin <= sreal ? sbyte_w : 8'd0;
             end
 
 `ifndef SYNTHESIS
@@ -551,6 +743,10 @@ module tile_feeder (
                     if (can_load) sh_lt <= sh_lt + 9'd1;
                     if (consumed && !pv)
                         $display("ERROR t=%0t: tile_feeder col %0d window open but pin empty", $time, CC);
+                    if (adv && swn_c && (scnt != 3'd7))
+                        $display("ERROR t=%0t: tile_feeder col %0d swaps with %0d shadow items", $time, CC, scnt);
+                    if (stake && capv2 && !sld0)
+                        $display("ERROR t=%0t: tile_feeder col %0d overwrites a live shadow word", $time, CC);
                     // a word is only overwritten when it is used up
                     if (take && capv && !ld0)
                         $display("ERROR t=%0t: tile_feeder col %0d overwrites a live word", $time, CC);
