@@ -129,15 +129,35 @@ module out_buf (
     wire [`O_W:0] o_p3  = {1'b0, o_cols} + 7'd3;
     wire [4:0]    nw_in = o_p3[6:2];                                  // ceil(O/4), 1..16
 
+    // SRAM port clock gates.  The macro's .lib charges internal energy on every edge of a
+    // port's clock pin, selected or not, so each port's clock runs only in cycles in which
+    // the port is accessed (enable = !csb).  The address/data timing is unchanged: the
+    // gated edge is the clk edge of the access cycle.
+    wire gclk0, gclk1;                  // port 0 writes the drain beats, port 1 reads
+`ifdef SYNTHESIS
+    (* keep *) sky130_fd_sc_hd__dlclkp_1 u_cg0 (.CLK(clk), .GATE(wr_valid), .GCLK(gclk0));
+`else
+    reg u_cg0_lat;                      // latch-based gate: enable captured while clk is low
+    always @* if (!clk) u_cg0_lat = wr_valid;
+    assign gclk0 = clk & u_cg0_lat;
+`endif
+`ifdef SYNTHESIS
+    (* keep *) sky130_fd_sc_hd__dlclkp_1 u_cg1 (.CLK(clk), .GATE(issue), .GCLK(gclk1));
+`else
+    reg u_cg1_lat;                      // latch-based gate: enable captured while clk is low
+    always @* if (!clk) u_cg1_lat = issue;
+    assign gclk1 = clk & u_cg1_lat;
+`endif
+
     sky130_sram_1kbyte_1rw1r_32x256_8 u_sram (
-        .clk0   (clk),
+        .clk0   (gclk0),
         .csb0   (~wr_valid),
         .web0   (1'b0),
         .wmask0 (4'hF),
         .addr0  ({wr_bank, wro, tx_q | wseg, bc[0]}),
         .din0   (wr_data),
         .dout0  (),
-        .clk1   (clk),
+        .clk1   (gclk1),
         .csb1   (~issue),
         .addr1  ({rd_bank, ro, rcw}),
         .dout1  (dout1)
