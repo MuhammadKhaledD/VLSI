@@ -767,18 +767,26 @@ module tile_feeder (
                 end
             end
 
-            // column geometry: data only, loaded with the tile
-            always @(posedge clk) begin
-                if (tile_start) begin
-                    c_ox0  <= cox0_w;
-                    c_pxs  <= cpxs_w;
-                    c_fcw  <= clc_w[5:2];
-                    c_ylim <= cy0_w + {2'b00, cfg_k} - 7'd1;
-                    c_pxm  <= cpxm_w;
-                    c_fcwm <= clcm_w[5:2];
-                    c_sxe  <= csxe_w;
-                    c_swe  <= csxe_w[5:2];
-                end
+            // column geometry: data only, loaded with the tile.  These 46 bits change
+            // once per tile, so they get a latch-based clock gate (enable tile_start)
+            // instead of a load-enable mux.
+            wire gck_t;
+`ifdef SYNTHESIS
+            (* keep *) sky130_fd_sc_hd__dlclkp_1 u_cgt (.CLK(clk), .GATE(tile_start), .GCLK(gck_t));
+`else
+            reg ts_lat;                          // tile_start captured while clk is low
+            always @* if (!clk) ts_lat = tile_start;
+            assign gck_t = clk & ts_lat;
+`endif
+            always @(posedge gck_t) begin
+                c_ox0  <= cox0_w;
+                c_pxs  <= cpxs_w;
+                c_fcw  <= clc_w[5:2];
+                c_ylim <= cy0_w + {2'b00, cfg_k} - 7'd1;
+                c_pxm  <= cpxm_w;
+                c_fcwm <= clcm_w[5:2];
+                c_sxe  <= csxe_w;
+                c_swe  <= csxe_w[5:2];
             end
 
             // pixel pin: data only, no reset (valid is gated by pv)

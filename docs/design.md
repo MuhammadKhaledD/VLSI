@@ -7,8 +7,8 @@ The repository holds two versions, both with top module `conv_accel` and the sam
 
 | Version | File list | LibreLane config | Run output | Run tag |
 |---|---|---|---|---|
-| **Base** (graded for correctness and PPA) | `rtl/files.f` | `config/config.json` | `final/` | `final_h` |
-| **Overlapped jobs** (bonus) | `rtl/files_overlapped.f` | `config/config_overlapped.json` | `final_overlapped/` | `ovl_h` |
+| **Base** (graded for correctness and PPA) | `rtl/files.f` | `config/config.json` | `final/` | `fg` |
+| **Overlapped jobs** (bonus) | `rtl/files_overlapped.f` | `config/config_overlapped.json` | `final_overlapped/` | `fgo` |
 
 Sections 1–8 describe the base version, and their signoff numbers come from `final/`. Section 9 describes the
 overlapped version and sets its results beside the base's.
@@ -320,7 +320,32 @@ and LibreLane version, at nom_tt:
      floorplan of item 7): max_tt setup +0.933 ns, nom_tt +1.290 ns. None of the reported worst paths (2,000
      endpoints at nom_tt, slack up to 9.9 ns) passes through `n_q`. The worst paths now start at the latched K (`k_q` → `img_mem` arbitration → `u_bank1` port-0
      address, +1.290 ns) and at the tile origin (`tile_oy0` → a lane's next word index, +1.338 ns).
-12. **Not kept, other:** the 1 KB macro `sram_1rw1r_32_256_8_sky130` (smaller, 168,000 µm²) draws 19.03 pJ per clock
+12. **Clock gates on data registers, and timing-driven placement (runs `fg`, `fgo`).** These registers loaded
+   through a load-enable mux. Now each group of them gets its clock through a `sky130_fd_sc_hd__dlclkp_1` and
+   loads only when it takes new data. That adds 27 gates, 42 `dlclkp` in all:
+   - **`img_mem` capture registers.** The 2 × 8 × 32-bit capture registers (main lane and shadow lane per channel)
+     load only when a word arrives for their lane: 16 gates (`u_cgc`, `u_cgc2`).
+   - **`tile_feeder` per-tile constants.** The 8 × 46 bits of column geometry change once per tile. One gate per
+     column (`u_cgt`, enable `tile_start`): 8 gates.
+   - **`rescale` stages.** The shift, product, sum and pixel registers loaded on every ready cycle, so they toggled
+     while the pipeline was idle. Each stage now loads only when a valid beat moves into it (`r1 & in_valid`,
+     `r2 & v1`, `r3 & v2`): 3 gates (`u_cg1`..`u_cg3`). The valid bits keep their reset and enables.
+   - **Placement.** `PL_TIMING_DRIVEN` is true in both configs. The first run of this RTL without it failed
+     max_tt setup (−0.673 ns; nom_tt −0.187 ns) on `tile_oy0` → feeder column 6 paths.
+   - **Behaviour.** Unchanged. p1–p6 cycles are the same in RTL and at gate level, and the fuzz suite of section 5.3
+     passes on both versions.
+   - **Measured enable duty (p6, RTL).** Capture 21 %, shadow capture 6.9 %, `tile_start` 0.67 %, rescale stages
+     10.7 %.
+   - **Signoff, Base (`fe` → `fg`).**
+     - Power: `power__total` 20.12 → 13.18 mW (−34.5 %).
+     - Standard-cell area: 777,588 → 766,705 µm² (−1.4 %).
+     - Setup: nom_tt ws +1.290 → +1.213 ns.
+     - Energy: 3.77 → 2.49 µJ (−34.1 %).
+   - **Caveat on the reported power.** As for item 10, the vectorless analysis scales each gated clock by the
+     static probability of its enable, which is near 0 for these product enables. The measured duties above are
+     higher, so part of the reported saving is an artefact of the vectorless method. The data registers do toggle
+     less: they no longer load on idle cycles.
+13. **Not kept, other:** the 1 KB macro `sram_1rw1r_32_256_8_sky130` (smaller, 168,000 µm²) draws 19.03 pJ per clock
    edge against 9.59 pJ for `sky130_sram_1kbyte_1rw1r_32x256_8`.
 
 Worst paths after global routing (partial run P-FINAL), all within 0.18 ns of each other:
@@ -335,10 +360,13 @@ the most against the global-route estimate (section 5.2).
 ## 4. Flip-flops per block
 
 These counts come from a Yosys synthesis (`synth -noabc`) of the submitted RTL with the hierarchy kept. LibreLane
-flattens the design, after which cross-block optimisation leaves **5,680 flip-flops** (1,186 `dfrtp`, 42 `dfstp`,
-4,388 `dfxtp_2` and the 64 instantiated `dfxtp_1`) plus 15 clock-gate cells (`dlclkp`: 8 PE-row gates, 7 SRAM-port
-gates). That is the LibreLane synthesis report of the submitted Base run; the Overlapped run has 5,686 (4,394
-`dfxtp_2`, section 9).
+flattens the design, after which cross-block optimisation leaves **5,752 flip-flops** (1,186 `dfrtp`, 42 `dfstp`,
+4,460 `dfxtp_2` and the 64 instantiated `dfxtp_1`) plus 42 clock-gate cells (`dlclkp`: 8 PE-row gates, 7 SRAM-port
+gates, 16 `img_mem` capture gates, 8 feeder tile gates, 3 rescale gates). That is the LibreLane synthesis report of
+the submitted Base run (`fg`); the Overlapped run (`fgo`) has 5,758 (4,466 `dfxtp_2`, section 9). The table below
+counts the RTL before item 12 (hierarchy kept). Item 12 changes how registers are clocked, not what they store. After
+flattening, the count rose from 5,680 (run `fe`, without the item-12 gates) to 5,752; we did not re-measure the
+per-block counts.
 
 | Block | Flip-flops | What they store |
 |---|---|---|
@@ -389,47 +417,49 @@ Full LibreLane 3.0.14 runs, all with `CLOCK_PERIOD` 13.0 ns:
 - **Baseline**: commit `d7b2ff9`, before the optimisations of section 3;
 - **Previous submission**: run `final_h`, items 1–4 of section 3;
 - **Run `fb`**: items 1–7 (the wide die), before the packed band and the fast schedule; not clean (max_tt setup);
-- **Submitted run**: run tag `fe`, exactly `config/config.json` and the RTL of this repository (items 1–11); its
+- **Run `fe`**: items 1–11, the previous candidate (before item 12);
+- **Submitted run**: run tag `fg`, exactly `config/config.json` and the RTL of this repository (items 1–12); its
   `final/` is the submitted `final/`.
 
-| Metric | Baseline | Previous submission | Run `fb` | **Submitted run (`fe`)** |
-|---|---|---|---|---|
-| TT setup ws (nom_tt, graded) | +1.942 ns | +0.904 ns | +0.263 ns | **+1.290 ns** (min_tt +1.827, max_tt +0.933) |
-| TT setup violations (nom / min / max) | 0 / 0 / 0 | 0 / 0 / 0 | 0 / 0 / **1** (max_tt −0.179 ns) | **0 / 0 / 0** |
-| TT hold ws (nom / min / max) | −0.034 / +0.023 / −0.097 ns | +0.315 / +0.410 / +0.228 ns | +0.297 / +0.371 / +0.155 ns | **+0.204 / +0.326 / +0.099 ns** |
-| Achieved period (`CLOCK_PERIOD` − ws) | 11.058 ns | 12.096 ns | 12.737 ns | **11.710 ns** |
-| p6 cycles | 29,002 | 25,422 | 23,159 (RTL) | **16,011** (3,254 + 12,757; RTL = gate level) |
-| Gate-level sim of `final/nl` (section 5.3) | – | – | – | **32/32 kit tests, 9/9 batch tests, protocol: pass; 0 X/Z** |
-| Time | 0.3207 ms | 0.3075 ms | 0.2950 ms | **0.1875 ms** |
-| Total area (stdcell + macros 950,502 µm²) | 1.5707 mm² (620,197) | 1.6034 mm² (652,852) | 1.6077 mm² (657,245) | **1.7281 mm²** (777,588) |
-| `power__total` | 27.48 mW | 25.89 mW | 26.69 mW | **20.12 mW** |
-| Energy | 8.81 µJ | 7.96 µJ | 7.87 µJ | **3.77 µJ** |
-| LVS | 0 errors | 0 errors | 0 errors | **0 errors** |
-| KLayout DRC / XOR | 0 / 0 | 0 / 0 | 0 / 0 | **0 / 0** |
-| Magic DRC, full GDS (total / outside the macros) | 15,963,402 / 0 | 15,963,402 / 0 | – | not completed: Magic ran out of memory (section 6, item 1) |
-| Magic DRC, flow step (`magic__drc_error__count`) | 15,963,402 | 0 | 0 | **0** (SRAM macros as abstract views) |
-| Antenna violating nets / pins | 0 / 0 | 0 / 0 | 0 / 0 | **0 / 0** |
-| Detailed-routing DRC / illegal overlaps | 0 / 0 | 0 / 0 | 0 / 0 | **0 / 0** |
-| Max slew / cap / fanout warnings (nom_tt pins) | 1,331 / 193 / 228 | 1,973 / 48 / 312 | 2,173 / 49 / 316 | **1,950 / 52 / 561** |
-| Flow end status | `ERROR` (hold, Magic DRC) | Flow complete | `ERROR` (max_tt setup) | **Flow complete** (warnings only, section 6) |
+| Metric | Baseline | Previous submission | Run `fb` | Run `fe` | **Submitted run (`fg`)** |
+|---|---|---|---|---|---|
+| TT setup ws (nom_tt, graded) | +1.942 ns | +0.904 ns | +0.263 ns | +1.290 ns (min_tt +1.827, max_tt +0.933) | **+1.213 ns** (min_tt +1.742, max_tt +0.876) |
+| TT setup violations (nom / min / max) | 0 / 0 / 0 | 0 / 0 / 0 | 0 / 0 / **1** (max_tt −0.179 ns) | 0 / 0 / 0 | **0 / 0 / 0** |
+| TT hold ws (nom / min / max) | −0.034 / +0.023 / −0.097 ns | +0.315 / +0.410 / +0.228 ns | +0.297 / +0.371 / +0.155 ns | +0.204 / +0.326 / +0.099 ns | **+0.214 / +0.344 / +0.101 ns** |
+| Achieved period (`CLOCK_PERIOD` − ws) | 11.058 ns | 12.096 ns | 12.737 ns | 11.710 ns | **11.787 ns** |
+| p6 cycles | 29,002 | 25,422 | 23,159 (RTL) | 16,011 | **16,011** (3,254 + 12,757; RTL = gate level) |
+| Gate-level sim of `final/nl` (section 5.3) | – | – | – | 32/32, 9/9, protocol: pass | **32/32 kit tests, 9/9 batch tests, protocol: pass; 0 X/Z** |
+| Time | 0.3207 ms | 0.3075 ms | 0.2950 ms | 0.1875 ms | **0.1887 ms** |
+| Total area (stdcell + macros 950,502 µm²) | 1.5707 mm² (620,197) | 1.6034 mm² (652,852) | 1.6077 mm² (657,245) | 1.7281 mm² (777,588) | **1.7172 mm²** (766,705) |
+| `power__total` | 27.48 mW | 25.89 mW | 26.69 mW | 20.12 mW | **13.18 mW** |
+| Energy | 8.81 µJ | 7.96 µJ | 7.87 µJ | 3.77 µJ | **2.49 µJ** |
+| LVS | 0 errors | 0 errors | 0 errors | 0 errors | **0 errors** |
+| KLayout DRC / XOR | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 | **0 / 0** |
+| Magic DRC, full GDS (total / outside the macros) | 15,963,402 / 0 | 15,963,402 / 0 | – | not completed (out of memory) | not run (section 6, item 1) |
+| Magic DRC, flow step (`magic__drc_error__count`) | 15,963,402 | 0 | 0 | 0 | **0** (SRAM macros as abstract views) |
+| Antenna violating nets / pins | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 | **0 / 0** |
+| Detailed-routing DRC / illegal overlaps | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 | **0 / 0** |
+| Max slew / cap / fanout warnings (nom_tt pins) | 1,331 / 193 / 228 | 1,973 / 48 / 312 | 2,173 / 49 / 316 | 1,950 / 52 / 561 | **756 / 67 / 403** |
+| Flow end status | `ERROR` (hold, Magic DRC) | Flow complete | `ERROR` (max_tt setup) | Flow complete | **Flow complete** (warnings only, section 6) |
 
-- **Against the previous submission:** Time **−39.0 %** (cycles −37.0 %, period −3.2 %), energy **−52.6 %**, area
-  **+7.8 %**.
+- **Against the previous submission:** Time **−38.6 %** (cycles −37.0 %, period −2.6 %), energy **−68.8 %**, area
+  **+7.1 %**. Against run `fe`: Time +0.66 %, area −0.63 %, energy −34.1 % (item 12).
   - Cycles: the packed last band (item 8) and the fast schedule (item 9).
-  - Power: mostly the SRAM port clock gates (item 10). The reported value has no macro clock power at all; the
-    real saving is about half of it (item 10).
-  - Area, against run `fb` (+120,343 µm² of standard cells): combinational cells +47,162, flip-flops +34,031
+  - Power: mostly the SRAM port clock gates (item 10) and the data-register clock gates (item 12). The reported
+    value has no macro clock power at all; the real saving is smaller (items 10 and 12).
+  - Area, run `fe` against run `fb` (+120,343 µm² of standard cells): combinational cells +47,162, flip-flops +34,031
     (4,193 → 5,680), timing-repair and hold buffers +27,851, other buffers +6,824, clock buffers +2,187, antenna
     diodes +1,369 µm².
 - **`power__total`** is the value of the **last** STA corner, `max_ff_n40C_1v95` (LibreLane 3.0.14 merges the
-  per-corner power metrics in `STA_CORNERS` order without a corner suffix). The TT reports of the same run give
-  nom_tt 17.01 mW, min_tt 16.68 mW, max_tt 17.29 mW. We did not reorder the corners to change the metric.
-- **Worst setup paths at signoff (nom_tt):** latched K (`u_tile_feeder.k_q`) → `img_mem` port-0 arbitration →
+  per-corner power metrics in `STA_CORNERS` order without a corner suffix). The TT reports of run `fg` give
+  nom_tt 11.13 mW, min_tt 10.91 mW, max_tt 11.33 mW (run `fe`: 17.01 / 16.68 / 17.29 mW). We did not reorder the corners to change the metric.
+- **Worst setup path of run `fg` (nom_tt):** a flip-flop → `img_mem` arbitration → `u_bank1` address, +1.213 ns.
+- **Worst setup paths of run `fe` (nom_tt):** latched K (`u_tile_feeder.k_q`) → `img_mem` port-0 arbitration →
   `u_bank1` `addr0` +1.290 ns (17 of the 2,000 reported endpoints). Then the tile origin (`tile_oy0`) → each lane's
   next word index (`rwx`, `srwx`) +1.338 ns, and a lane's request state → `u_bank0` +1.580 ns. K and the tile origin
   change at most once per tile, so registering values derived from them would raise the worst slack only to the
   +1.58 ns of the request paths (about 2.5 % of Time). We did not make that change.
-- **Worst hold paths:** input ports (`in_data` → `img_mem` held write data and `u_bank0` `din0`, `cfg_image_size`,
+- **Worst hold paths (run `fe`; run `fg`: +0.214 ns at nom_tt, +0.101 ns at max_tt):** input ports (`in_data` → `img_mem` held write data and `u_bank0` `din0`, `cfg_image_size`,
   `cfg_kernel_size`, `in_valid`) → their first flops: +0.204 ns at nom_tt, +0.099 ns at max_tt. Register-to-register
   paths are all above them, which is why the post-GRT hold margin stays 0.75 ns (section 3, item 3).
 
@@ -441,7 +471,18 @@ Full LibreLane 3.0.14 runs, all with `CLOCK_PERIOD` 13.0 ns:
   - `sh sim/run_extra.sh`: also passes. It runs the array and rescale unit tests (reset, X, rescale corners),
     `tb/tb_edge.v` (16 jobs with forced feeder stalls, mid-job resets, every image read checked against the
     feeder's window) and all 41 scenarios of `tb/tb_abc_critical.v`.
-- **Gate level** on `final/nl/conv_accel.nl.v` and `final_overlapped/nl/conv_accel.nl.v`.
+  - Randomized and corner-case suite (generated with `model/gold.py`; the generator is not in the repository):
+    105 tests, 664 jobs, under 9 stall profiles (input gaps up to 1,500 cycles, output stalls up to 60 cycles at
+    99 % probability, start delays up to 5,000 cycles). It covers:
+    - every O mod 8 for K = 2..16, and N from K to 64;
+    - corner and centre impulses, and N = 16..20, 31, 33 and 61..64;
+    - M/s extremes, exact halves, the 255/256 boundary and 32-bit rounding overflow;
+    - back-to-back runs of up to 64 tiny jobs, and long idle gaps.
+
+    Results: kit and batch testbenches, both versions, the RTL of items 1–12 (plus p6): **all pass**, 0 X/Z,
+    0 interface errors. The same suite on the RTL without item 12 also passes. A 36-test subset (155,082 job cycles)
+    also passes at gate level on the netlists of runs `fe` and `feo`.
+- **Gate level** on `final/nl/conv_accel.nl.v` (run `fg`) and `final_overlapped/nl/conv_accel.nl.v` (run `fgo`).
   - Setup: Icarus with `-DFUNCTIONAL -DUNIT_DELAY=#1`, i.e. zero-delay combinational cells and 1 ns
     clock-to-Q on flops and latches, no SDF. The PDK's SRAM models are used.
   - Kit testbench, all 32 tests: **32/32**, 0 X/Z output words, 0 `ERROR` lines. Base p6: 3,254 + 12,757 =
@@ -489,6 +530,9 @@ Every check runs: Magic and KLayout DRC, LVS, antenna, XOR. The following are wa
        7.6 GiB). This layout is larger than the previous submission's (2.6 × 1.4 mm die, 578,193 instances), and
        the run produced no report. So for `fe` we have no full-GDS count. The macros are the same PDK cells as in
        `final_h`, so their internal errors are the same kind.
+   - **Evidence, submitted run (`fg`).** Flow step with abstract views: **0 errors** (`final/metrics.json`). We did not
+     run the full-GDS check: on `fe`, a layout of the same size, it ran out of memory. The macros and their outlines
+     are the same as in `fe`.
      - Why two checks: LibreLane turns each Magic error box into a Python object. With 16 million boxes inside the
        vendor macros, that conversion alone needs more than the machine's RAM, so the flow step uses the abstract
        views. The abstract-view check is the flow's own pass/fail on our layout.
@@ -502,22 +546,22 @@ Every check runs: Magic and KLayout DRC, LVS, antenna, XOR. The following are wa
      only".
 3. **Max slew, capacitance and fanout.** LibreLane reports these as warnings; they do not stop the flow. The FAQ
    asks for them to be listed and reduced where possible.
-   - Submitted run, nom_tt (pins): **1,950 max-slew, 52 max-cap, 561 max-fanout**. All TT corners: slew warnings at
-     max_tt 2,485 / min_tt 1,084, cap 64 / 36.
-   - ss and ff corners (not graded, item 4; `final/metrics.json`): worst is max_ss with **21,866 max-slew, 177 max-cap**,
-     which are also the corner-less totals `design__max_slew_violation__count` / `design__max_cap_violation__count`;
-     nom_ss 18,498 / 132, min_ss 14,193 / 79, ff corners 103–337 / 35–61. Max-fanout is 561 at every corner.
+   - Submitted run (`fg`), nom_tt (pins): **756 max-slew, 67 max-cap, 403 max-fanout**. Other TT corners: slew
+     warnings at max_tt 964 / min_tt 455, cap 80 / 47. Run `fe`: 1,950 / 52 / 561 at nom_tt.
+   - ss and ff corners (not graded, item 4; `final/metrics.json`): the corner-less totals
+     `design__max_slew_violation__count` / `design__max_cap_violation__count` (the worst corner) are **13,140 / 121**
+     (run `fe`: 21,866 / 177, at max_ss). Max-fanout is 403.
    - Reduced from the first full run (3,564 slew, 193 cap at nom_tt) by long-wire buffering
      (`DESIGN_REPAIR_MAX_WIRE_LENGTH` / `GRT_DESIGN_REPAIR_MAX_WIRE_LENGTH` 800 µm, `CTS_CLK_MAX_WIRE_LENGTH`
      400 µm) and by re-running design repair after global routing (`RUN_POST_GRT_DESIGN_REPAIR`).
    - Max-fanout: mostly clock-tree leaf buffers. TritonCTS puts up to 14 flip-flops on one leaf buffer, above the
-     limit of 8; 369 of the 470 violating pins in the nom_tt report are such leaves. The previous submission had
-     312 warnings with 4,193 flip-flops; this design has 5,680.
+     limit of 8 (run `fe`: 369 of the 470 violating pins in the nom_tt report were such leaves). The previous
+     submission had 312 warnings with 4,193 flip-flops; this design has 5,752.
    - What remains: high-fanout control nets that span the 2.6 × 1.4 mm die (the array drain and clock-gate enables,
      feeder broadcast nets), the SRAM `addr`/`din` pins (their `.lib` limit is the fixed 0.5 ns, section 7), and nets
      whose slew only exceeds the limit after RCX. Timing is met at all TT corners with these slews (the STA uses
      them).
-4. **Setup and hold at the ss/ff corners.** Reported as warnings by the checkers (ss setup −10.3 ns, ss hold
+4. **Setup and hold at the ss/ff corners.** Reported as warnings by the checkers (run `fg`: ss setup −9.25 ns, ss hold
    −1.6 ns). Not graded: the SRAM `.lib` is TT-only and is used unchanged at every corner, and the project
    grades timing at the typical corner. `SETUP_VIOLATION_CORNERS` keeps LibreLane's default; the flow still ends
    with "Flow complete" because these checks only warn.
@@ -609,32 +653,34 @@ RTL file names and in one antenna setting:
   stopped with an OpenROAD global-router error: `GRT-0183`, heap underflow during 3D maze routing on the clock net
   `clknet_leaf_236_clk_regs`, while re-routing after the repair. It failed the same way with the ratio margin raised
   from 10 to 15.
-- Diode-only repair passed: 770 → 213 → 24 violations over its three iterations, 2,338 diodes.
+- Diode-only repair passed: in run `feo`, 770 → 213 → 24 violations over its three iterations, 2,338 diodes. Run
+  `fgo` (same setting, RTL of item 12) ends with 667 diodes and 0 antenna violations.
 
-| Metric | Base (`final/`, run `fe`) | Overlapped (`final_overlapped/`, run `feo`) | Change |
+| Metric | Base (`final/`, run `fg`) | Overlapped (`final_overlapped/`, run `fgo`) | Change |
 |---|---|---|---|
-| Total area | 1.7281 mm² | **1.7324 mm²** | +0.25 % |
-| – standard cells / macros | 777,588 / 950,502 µm² | 781,912 / 950,502 µm² | |
-| `power__total` | 20.12 mW | **21.21 mW** | +5.4 % |
+| Total area | 1.7172 mm² | **1.7183 mm²** | +0.06 % |
+| – standard cells / macros | 766,705 / 950,502 µm² | 767,819 / 950,502 µm² | |
+| `power__total` | 13.18 mW | **13.82 mW** | +4.9 % |
 | p6 batch total cycles | 16,012 | **15,912** | −0.6 % |
-| Achieved period | 11.710 ns | **11.959 ns** | +2.1 % |
-| p6 batch time (cycles × achieved period) | 0.1875 ms | **0.1903 ms** | +1.5 % |
-| p6 batch energy (`power__total` × time) | 3.77 µJ | **4.04 µJ** | +7.0 % |
-| TT setup ws nom / min / max | +1.290 / +1.827 / +0.933 ns | +1.041 / +1.632 / +0.677 ns | |
-| TT hold ws nom / min / max | +0.204 / +0.326 / +0.099 ns | +0.199 / +0.329 / +0.087 ns | |
-| Flip-flops after flattening | 5,680 | 5,686 | +6 |
+| Achieved period | 11.787 ns | **10.759 ns** | −8.7 % |
+| p6 batch time (cycles × achieved period) | 0.1887 ms | **0.1712 ms** | −9.3 % |
+| p6 batch energy (`power__total` × time) | 2.49 µJ | **2.37 µJ** | −4.9 % |
+| TT setup ws nom / min / max | +1.213 / +1.742 / +0.876 ns | +2.241 / +2.576 / +1.983 ns | |
+| TT hold ws nom / min / max | +0.214 / +0.344 / +0.101 ns | +0.369 / +0.456 / +0.274 ns | |
+| Flip-flops after flattening | 5,752 | 5,758 | +6 |
 | LVS / KLayout DRC / Magic DRC / XOR | 0 / 0 / 0 / 0 | 0 / 0 / 0 / 0 | |
 | Antenna nets / pins, routing DRC | 0 / 0, 0 | 0 / 0, 0 | |
-| Max slew / cap / fanout warnings (nom_tt pins) | 1,950 / 52 / 561 | 2,460 / 55 / 614 | |
+| Max slew / cap / fanout warnings (nom_tt pins) | 756 / 67 / 403 | 996 / 43 / 520 | |
 
 The batch cycles are the architectural gain. The period, area and power differences come from the two place-and-route
 runs, not from the overlap logic:
-- The worst path of the overlapped run is the registered array enable (`arr_en`) → `img_mem` port arbitration →
-  `u_bank1` inputs (+1.041 ns). The overlap does not change that logic.
-- The base run's worst path ends at the same arbitration, from K (+1.290 ns, section 5.2).
+- The worst path of the overlapped run ends at `u_bank0` through the `img_mem` port arbitration (+2.241 ns); the
+  base run's ends at `u_bank1` through the same arbitration (+1.213 ns, section 5.2). The overlap does not change
+  that logic.
+- In the previous pair of runs (`fe` / `feo`, without item 12), the order was reversed: +1.290 / +1.041 ns.
 
-On p6, where the overlap saves only 100 cycles, the overlapped run's longer period outweighs the saving: its batch
-time is 1.5 % and its batch energy 7.0 % above the base run's. On the batch tests with many short jobs, the
+On p6 the overlap saves 100 cycles (0.6 %); with its shorter period, the overlapped run's batch time is 9.3 % and its
+batch energy 4.9 % below the base run's. On the batch tests with many short jobs, the
 overlap saves up to 35 % of the cycles (table above). Magic DRC runs with the SRAM macros as abstract views in both
 configs (section 6.1).
 

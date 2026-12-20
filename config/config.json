@@ -108,6 +108,7 @@
     1380
   ],
   "PL_TARGET_DENSITY_PCT": 50,
+  "PL_TIMING_DRIVEN": true,
   "IO_EXCLUDE_PIN_REGION": ["left:*", "right:*", "top:0-820", "top:2000-2600", "bottom:0-820", "bottom:2000-2600"],
   "PDN_MACRO_CONNECTIONS": [
     "u_kern_mem.u_sram vccd1 vssd1 vccd1 vssd1",

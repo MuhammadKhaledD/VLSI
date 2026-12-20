@@ -465,16 +465,26 @@ module img_mem (
 
             // at most one of sel0..sel3 is set (one grant per channel and cycle):
             // an AND-OR select instead of a priority chain
-            always @(posedge clk) begin
-                if ((sel0 | sel1 | sel2 | sel3) & rsp_take[i])
-                    cap_r <= ({32{sel0}} & dout1_0) | ({32{sel1}} & dout1_1) |
-                             ({32{sel2}} & dout0_0) | ({32{sel3}} & dout0_1);
-            end
-            always @(posedge clk) begin
-                if ((sel0 | sel1 | sel2 | sel3) & rsp_take2[i])
-                    cap2_r <= ({32{sel0}} & dout1_0) | ({32{sel1}} & dout1_1) |
-                              ({32{sel2}} & dout0_0) | ({32{sel3}} & dout0_1);
-            end
+            wire [31:0] rdw  = ({32{sel0}} & dout1_0) | ({32{sel1}} & dout1_1) |
+                               ({32{sel2}} & dout0_0) | ({32{sel3}} & dout0_1);
+            wire        cen  = (sel0 | sel1 | sel2 | sel3) & rsp_take[i];
+            wire        cen2 = (sel0 | sel1 | sel2 | sel3) & rsp_take2[i];
+
+            // the two 32-bit capture registers load only when a word arrives for their
+            // lane: each has its own latch-based clock gate instead of a load-enable mux
+            wire gck, gck2;
+`ifdef SYNTHESIS
+            (* keep *) sky130_fd_sc_hd__dlclkp_1 u_cgc  (.CLK(clk), .GATE(cen),  .GCLK(gck));
+            (* keep *) sky130_fd_sc_hd__dlclkp_1 u_cgc2 (.CLK(clk), .GATE(cen2), .GCLK(gck2));
+`else
+            reg cen_lat, cen2_lat;               // enables captured while clk is low
+            always @* if (!clk) cen_lat  = cen;
+            always @* if (!clk) cen2_lat = cen2;
+            assign gck  = clk & cen_lat;
+            assign gck2 = clk & cen2_lat;
+`endif
+            always @(posedge gck)  cap_r  <= rdw;
+            always @(posedge gck2) cap2_r <= rdw;
             always @(`ACCEL_RST_SENS) begin
                 if (!rst_n) rv_r <= 1'b0;
                 else        rv_r <= (sel0 | sel1 | sel2 | sel3) & rsp_take[i];
