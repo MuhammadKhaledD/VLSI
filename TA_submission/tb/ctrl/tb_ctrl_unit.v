@@ -1,9 +1,10 @@
 // ============================================================================
-// tb_ctrl_unit.v  --  unit testbench for ctrl_job + out_buf + out_pack
+// tb_ctrl_unit.v  --  unit testbench for ctrl_job + out_buf + shared_mem + out_pack
 //
-// Tests S5 band-readiness gating, S6 ping-pong buffering inside out_buf,
-// S_BWAIT backpressure safety, zero-slack pack_done (O^2 % 4 == 0), O=1,
-// back-to-back odd/even band jobs without reset, and async reset recovery.
+// Tests S5 band-readiness gating, 12-row ring buffering in out_buf + shared_mem
+// (slot_busy backpressure + bottom-only fold tile_fold=1), S_BWAIT backpressure
+// safety, zero-slack pack_done (O^2 % 4 == 0), O=1, back-to-back odd/even band
+// jobs without reset, and async reset recovery (compatible with base & OVERLAPPED).
 // ============================================================================
 `timescale 1ns/1ps
 
@@ -17,15 +18,19 @@ module tb_ctrl_unit;
     reg        kern_loaded;
     reg  [6:0] rows_avail;
 
+    wire       sync_rst_n;
+    rst_sync u_rst_sync (.clk(clk), .rst_n(rst_n), .sync_rst_n(sync_rst_n));
+
     wire       ready, done;
     wire       accept = start & ready;
 
     reg  [31:0] ob_wr_data;
     reg         ob_wr_valid;
-    wire        ob_wr_done;
-    wire        tile_start, band_start;
+    wire        ob_wr_ready;
+    wire        ob_wr_done, ob_band_wr_done;
+    wire        tile_req, tile_ack, tile_fold, tile_last_in_band, band_start;
     wire [5:0]  tile_oy0, tile_ox0;
-    wire [3:0]  band_rows;
+    wire [3:0]  tile_band_rows, band_rows;
 
     wire [31:0] ob_pix_data;
     wire [2:0]  ob_pix_cnt;
@@ -35,12 +40,17 @@ module tb_ctrl_unit;
     wire        out_valid;
     reg         out_ready;
 
+    wire        sm_ob_wr_req, sm_ob_rd_req;
+    wire [8:0]  sm_ob_wr_addr, sm_ob_rd_addr;
+    wire [31:0] sm_ob_wr_data, sm_ob_rd_data;
+    wire [3:0]  sm_ob_wr_wmask;
+
     reg  [6:0]  job_n_r;
     reg  [4:0]  job_k_r;
     reg  [5:0]  job_o_r;
 
-    always @(posedge clk or negedge rst_n) begin
-        if (!rst_n) begin
+    always @(posedge clk) begin
+        if (!sync_rst_n) begin
             job_n_r <= 7'd0;
             job_k_r <= 5'd0;
             job_o_r <= 6'd0;
@@ -52,47 +62,101 @@ module tb_ctrl_unit;
     end
 
     ctrl_job u_ctrl (
-        .clk         (clk),
-        .rst_n       (rst_n),
-        .accept      (accept),
-        .job_n       (job_n_r),
-        .job_k       (job_k_r),
-        .job_o       (job_o_r),
-        .kern_loaded (kern_loaded),
-        .rows_avail  (rows_avail),
-        .wr_done     (ob_wr_done),
-        .band_done   (ob_band_done),
-        .pack_done   (op_done),
-        .ready       (ready),
-        .done        (done),
-        .tile_start  (tile_start),
-        .tile_oy0    (tile_oy0),
-        .tile_ox0    (tile_ox0),
-        .band_start  (band_start),
-        .band_rows   (band_rows)
+        .clk               (clk),
+        .rst_n             (rst_n),
+        .srst_n            (sync_rst_n),
+        .accept            (accept),
+        .job_n             (job_n_r),
+        .job_k             (job_k_r),
+        .job_o             (job_o_r),
+        .kern_loaded       (kern_loaded),
+        .rows_avail        (rows_avail),
+        .tile_ack          (tile_ack),
+        .band_wr_done      (ob_band_wr_done),
+        .band_done         (ob_band_done),
+        .pack_done         (op_done),
+        .ready             (ready),
+        .done              (done),
+        .tile_req          (tile_req),
+        .tile_oy0          (tile_oy0),
+        .tile_ox0          (tile_ox0),
+        .tile_fold         (tile_fold),
+        .tile_last_in_band (tile_last_in_band),
+        .tile_band_rows    (tile_band_rows),
+        .band_start        (band_start),
+        .band_rows         (band_rows)
     );
 
     out_buf u_obuf (
-        .clk        (clk),
-        .rst_n      (rst_n),
-        .tile_start (tile_start),
-        .tile_ox0   (tile_ox0),
-        .wr_data    (ob_wr_data),
-        .wr_valid   (ob_wr_valid),
-        .wr_done    (ob_wr_done),
-        .band_start (band_start),
-        .band_rows  (band_rows),
-        .o_cols     (job_o_r),
-        .pix_data   (ob_pix_data),
-        .pix_cnt    (ob_pix_cnt),
-        .pix_valid  (ob_pix_valid),
-        .pix_ready  (op_pix_ready),
-        .band_done  (ob_band_done)
+        .clk               (clk),
+        .rst_n             (rst_n),
+        .srst_n            (sync_rst_n),
+        .tile_ack          (tile_ack),
+        .tile_ox0          (tile_ox0),
+        .tile_fold         (tile_fold),
+        .tile_last_in_band (tile_last_in_band),
+        .tile_band_rows    (tile_band_rows),
+        .tile_o_cols       (job_o_r),
+        .wr_data           (ob_wr_data),
+        .wr_valid          (ob_wr_valid),
+        .wr_ready          (ob_wr_ready),
+        .wr_done           (ob_wr_done),
+        .band_wr_done      (ob_band_wr_done),
+        .band_start        (band_start),
+        .band_rows         (band_rows),
+        .o_cols            (job_o_r),
+        .pix_data          (ob_pix_data),
+        .pix_cnt           (ob_pix_cnt),
+        .pix_valid         (ob_pix_valid),
+        .pix_ready         (op_pix_ready),
+        .band_done         (ob_band_done),
+        .ob_wr_req         (sm_ob_wr_req),
+        .ob_wr_addr        (sm_ob_wr_addr),
+        .ob_wr_data        (sm_ob_wr_data),
+        .ob_wr_wmask       (sm_ob_wr_wmask),
+        .ob_rd_req         (sm_ob_rd_req),
+        .ob_rd_addr        (sm_ob_rd_addr),
+        .ob_rd_data        (sm_ob_rd_data)
+    );
+
+    shared_mem u_sm (
+        .clk          (clk),
+        .rst_n        (rst_n),
+        .ob_wr_req    (sm_ob_wr_req),
+        .ob_wr_addr   (sm_ob_wr_addr),
+        .ob_wr_data   (sm_ob_wr_data),
+        .ob_wr_wmask  (sm_ob_wr_wmask),
+        .img_wr_req   (1'b0),
+        .img_wr_addr  (8'd0),
+        .img_wr_data  (32'd0),
+        .img_wr_wmask (4'd0),
+        .img_wr_gnt   (),
+        .k_wr_req     (1'b0),
+        .k_wr_addr    (6'd0),
+        .k_wr_data    (32'd0),
+        .k_wr_wmask   (4'd0),
+        .k_wr_gnt     (),
+        .ob_rd_req    (sm_ob_rd_req),
+        .ob_rd_addr   (sm_ob_rd_addr),
+        .ob_rd_data   (sm_ob_rd_data),
+        .k_rd_req     (1'b0),
+        .k_rd_addr    (6'd0),
+        .k_rd_gnt     (),
+        .k_rd_data    (),
+        .img_rd0_req  (1'b0),
+        .img_rd0_addr (8'd0),
+        .img_rd0_gnt  (),
+        .img_rd0_data (),
+        .img_rd1_req  (1'b0),
+        .img_rd1_addr (8'd0),
+        .img_rd1_gnt  (),
+        .img_rd1_data ()
     );
 
     out_pack u_opack (
         .clk       (clk),
         .rst_n     (rst_n),
+        .srst_n    (sync_rst_n),
         .job_start (accept),
         .cfg_o     (cfg_o),
         .pix_data  (ob_pix_data),
@@ -128,64 +192,90 @@ module tb_ctrl_unit;
         end
     endtask
 
-    // Tile responder: waits `tile_delay` cycles after tile_start, then writes
-    // 16 drain beats matching sys_array's exact column-major order:
-    //   beat b: i = b/2, h = b%2, lane l -> (oy0 + 4*h + l, ox0 + 7 - i)
-    integer beat_idx, delay_cnt;
-    reg     tile_pend;
-    reg [5:0] lat_oy0, lat_ox0;
+    // 4-entry tile responder: accepts up to 4 lookahead tiles via tile_req/tile_ack,
+    // waits tile_delay cycles after previous tile finishes, then emits 16 row-major
+    // drain beats matching sys_array + rescale (r = 7..0, left cols 0..3 then right 4..7)
+    // and respects ob_wr_ready backpressure.
+    reg [5:0] rq_oy0  [0:3];
+    reg [5:0] rq_ox0  [0:3];
+    reg       rq_fold [0:3];
+    reg [1:0] rq_wr, rq_rd;
+    reg [2:0] rq_cnt;
+    integer   beat_idx, delay_cnt;
+
+    assign tile_ack = tile_req & (rq_cnt < 3'd4);
+
+    wire wr_adv   = !ob_wr_valid || ob_wr_ready;
+    wire pop_tile = (rq_cnt != 3'd0) && (delay_cnt == 0) && wr_adv && (beat_idx == 15);
 
     always @(posedge clk) begin
         cyc = cyc + 1;
         if (!rst_n) begin
-            tile_pend <= 1'b0;
-            beat_idx  <= 0;
-            delay_cnt <= 0;
+            rq_wr       <= 2'd0;
+            rq_rd       <= 2'd0;
+            rq_cnt      <= 3'd0;
+            beat_idx    <= 0;
+            delay_cnt   <= 0;
             ob_wr_valid <= 1'b0;
             ob_wr_data  <= 32'd0;
             held        <= 1'b0;
             done_seen   <= 1'b0;
         end else begin
-            // S5 invariant: tile_start must never fire before all needed rows are available
-            if (tile_start) begin
+            // S5 invariant: tile_req/tile_ack must never fire before all needed rows are available
+            if (tile_ack) begin
                 begin : chk_s5
                     integer req;
-                    req = tile_oy0 + cur_k + 7;
+                    req = tile_oy0 + cur_k + (tile_fold ? 0 : 7);
                     if (req > cur_n) req = cur_n;
                     if (!kern_loaded || rows_avail < req)
-                        fail("tile_start before kern_loaded and rows_avail >= req");
+                        fail("tile_ack before kern_loaded and rows_avail >= req");
                 end
-                tile_pend <= 1'b1;
-                lat_oy0   <= tile_oy0;
-                lat_ox0   <= tile_ox0;
-                delay_cnt <= tile_delay;
-                beat_idx  <= 0;
+                rq_oy0[rq_wr]  <= tile_oy0;
+                rq_ox0[rq_wr]  <= tile_ox0;
+                rq_fold[rq_wr] <= tile_fold;
+                rq_wr          <= rq_wr + 2'd1;
+                if (rq_cnt == 3'd0 || pop_tile)
+                    delay_cnt <= tile_delay;
             end
 
-            // Drive 16 beats after tile_delay
-            ob_wr_valid <= 1'b0;
-            if (tile_pend) begin
-                if (delay_cnt > 0) begin
-                    delay_cnt <= delay_cnt - 1;
-                end else begin
-                    begin : mk_beat
-                        integer bi, bh, l, ry, rx;
-                        reg [31:0] wd;
-                        bi = beat_idx / 2;
-                        bh = beat_idx % 2;
-                        wd = 32'd0;
-                        for (l = 0; l < 4; l = l + 1) begin
-                            ry = lat_oy0 + 4 * bh + l;
-                            rx = lat_ox0 + 7 - bi;
-                            if (ry < cur_o && rx < cur_o)
-                                wd[8*l +: 8] = grid[ry * cur_o + rx];
-                            else
-                                wd[8*l +: 8] = 8'hA5; // out-of-bounds poison byte
+            rq_cnt <= rq_cnt + {2'b00, tile_ack} - {2'b00, pop_tile};
+
+            // Drive 16 row-major beats per queued tile while honoring wr_ready
+            if (wr_adv) begin
+                ob_wr_valid <= 1'b0;
+                if (rq_cnt != 3'd0) begin
+                    if (delay_cnt > 0) begin
+                        delay_cnt <= delay_cnt - 1;
+                    end else begin
+                        begin : mk_beat
+                            integer r_idx, h_idx, l, ry, rx;
+                            reg [31:0] wd;
+                            r_idx = 7 - (beat_idx % 8);
+                            h_idx = beat_idx / 8;
+                            wd    = 32'd0;
+                            for (l = 0; l < 4; l = l + 1) begin
+                                if (rq_fold[rq_rd]) begin
+                                    ry = rq_oy0[rq_rd];
+                                    rx = 8 * r_idx + 4 * h_idx + l;
+                                end else begin
+                                    ry = rq_oy0[rq_rd] + r_idx;
+                                    rx = rq_ox0[rq_rd] + 4 * h_idx + l;
+                                end
+                                if (ry < cur_o && rx < cur_o)
+                                    wd[8*l +: 8] = grid[ry * cur_o + rx];
+                                else
+                                    wd[8*l +: 8] = 8'hA5; // out-of-bounds poison byte
+                            end
+                            ob_wr_valid <= 1'b1;
+                            ob_wr_data  <= wd;
+                            if (beat_idx == 15) begin
+                                beat_idx  <= 0;
+                                rq_rd     <= rq_rd + 2'd1;
+                                delay_cnt <= tile_delay;
+                            end else begin
+                                beat_idx  <= beat_idx + 1;
+                            end
                         end
-                        ob_wr_valid <= 1'b1;
-                        ob_wr_data  <= wd;
-                        if (beat_idx == 15) tile_pend <= 1'b0;
-                        else                beat_idx  <= beat_idx + 1;
                     end
                 end
             end
@@ -286,7 +376,7 @@ module tb_ctrl_unit;
 
     initial begin
         seed = 32'hC0117E57; errors = 0; cyc = 0; jobs_done = 0;
-        job_running = 1'b0; tile_pend = 1'b0; ob_wr_valid = 1'b0;
+        job_running = 1'b0; ob_wr_valid = 1'b0;
         start = 1'b0; kern_loaded = 1'b0; rows_avail = 7'd0;
         cfg_n = 7'd16; cfg_k = 5'd2; cfg_o = 6'd15;
         rst_n = 1'b0; out_ready = 1'b1;
@@ -299,11 +389,12 @@ module tb_ctrl_unit;
         run_unit_job(26, 3, 2, 100, 0, 0);   // O = 24 (3 bands, 576 px)
         run_unit_job(64, 3, 2, 100, 0, 0);   // O = 62 (8 bands, 3844 px)
 
-        // 2) O = 1 (single pixel) and odd band counts / odd pixel counts
+        // 2) O = 1 (single pixel) and odd band / bottom-fold cases (O=17, O=49)
         run_unit_job(16, 16, 2, 100, 0, 0);  // O = 1  (1 band, 1 px)
-        run_unit_job(19, 3,  2, 100, 0, 0);  // O = 17 (3 bands, 289 px)
+        run_unit_job(19, 3,  2, 100, 0, 0);  // O = 17 (3 bands, band 2 fold=1)
+        run_unit_job(64, 16, 2, 100, 0, 0);  // O = 49 (7 bands, band 6 fold=1)
 
-        // 3) Fast compute vs long output backpressure (forces S_BWAIT on prev band)
+        // 3) Fast compute vs long output backpressure (forces slot_busy & S_BWAIT)
         run_unit_job(64, 2, 1, 100, 0, 0);   // O = 63: compute faster than 504-px stream!
         run_unit_job(32, 3, 1, 50,  1, 0);   // O = 30 + 600-cycle out_ready stalls
 
@@ -328,6 +419,7 @@ module tb_ctrl_unit;
         job_running = 1'b0;
         repeat (3) @(negedge clk);
         rst_n = 1'b1;
+        repeat (2) @(negedge clk);
         run_unit_job(20, 4, 2, 100, 0, 0);
 
         if (errors == 0) $display("TB_CTRL_UNIT PASS (%0d jobs, %0d cycles)", jobs_done, cyc);

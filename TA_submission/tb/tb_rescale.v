@@ -29,7 +29,7 @@ module tb_rescale;
     reg         out_ready;
 
     rescale dut (
-        .clk(clk), .rst_n(rst_n),
+        .clk(clk), .rst_n(rst_n), .srst_n(rst_n),
         .acc_in(acc_in), .cfg_m(cfg_m), .cfg_s(cfg_s),
         .in_valid(in_valid), .in_ready(in_ready),
         .pix_out(pix_out), .out_valid(out_valid), .out_ready(out_ready)
@@ -255,9 +255,9 @@ module tb_rescale;
                         $display("ERROR beat %0d: got %h expected %h", out_idx, pix_out, exp_q[out_idx]);
                     end
                     lat = cyc - t_in[out_idx];
-                    if (out_idx < 395 && lat != 3) begin
+                    if (out_idx < 395 && lat != 5) begin
                         errors = errors + 1;
-                        $display("ERROR beat %0d: latency %0d, expected 3", out_idx, lat);
+                        $display("ERROR beat %0d: latency %0d, expected 5", out_idx, lat);
                     end
                 end
                 out_idx = out_idx + 1;

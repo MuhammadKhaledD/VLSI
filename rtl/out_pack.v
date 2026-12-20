@@ -28,6 +28,7 @@
 module out_pack (
     input  wire                 clk,
     input  wire                 rst_n,
+    input  wire                 srst_n,
     // job start and configuration
     input  wire                 job_start,
     input  wire [`O_W-1:0]      cfg_o,
@@ -93,22 +94,14 @@ module out_pack (
     // ---- sequential ----------------------------------------------------------------------------
     always @(`ACCEL_RST_SENS) begin
         if (!rst_n) begin
-            active     <= 1'b0;
-            rem        <= 12'd0;
-            res_cnt    <= 2'd0;
-            flush_pend <= 1'b0;
-            ow_valid   <= 1'b0;
-            ow_last    <= 1'b0;
-            done_r     <= 1'b0;
+            active   <= 1'b0;
+            ow_valid <= 1'b0;
+            done_r   <= 1'b0;
         end else begin
             done_r <= 1'b0;
             if (job_start) begin
-                active     <= 1'b1;
-                rem        <= cfg_o * cfg_o;
-                res_cnt    <= 2'd0;
-                flush_pend <= 1'b0;
+                active <= 1'b1;
             end else begin
-                // output word accepted by the consumer
                 if (ow_valid && out_ready) begin
                     ow_valid <= 1'b0;
                     if (ow_last) begin
@@ -116,23 +109,37 @@ module out_pack (
                         active <= 1'b0;
                     end
                 end
-                // new pixel beat taken
-                if (take) begin
-                    rem     <= rem_n;
-                    res_cnt <= new_cnt[1:0];
-                    if (have_word) begin
-                        ow_valid <= 1'b1;
-                        ow_last  <= last_beat & (new_cnt == 3'd0);
-                    end
-                    if (last_beat && (new_cnt != 3'd0))
-                        flush_pend <= 1'b1;          // partial residual still to send
-                end else if (flush_pend && out_free) begin
-                    // final partial word, upper bytes already zero
-                    ow_valid   <= 1'b1;
-                    ow_last    <= 1'b1;
-                    flush_pend <= 1'b0;
-                    res_cnt    <= 2'd0;
+                if (take && have_word) begin
+                    ow_valid <= 1'b1;
+                end else if (!take && flush_pend && out_free) begin
+                    ow_valid <= 1'b1;
                 end
+            end
+        end
+    end
+
+    always @(posedge clk) begin
+        if (!srst_n) begin
+            rem        <= 12'd0;
+            res_cnt    <= 2'd0;
+            flush_pend <= 1'b0;
+            ow_last    <= 1'b0;
+        end else if (job_start) begin
+            rem        <= cfg_o * cfg_o;
+            res_cnt    <= 2'd0;
+            flush_pend <= 1'b0;
+        end else begin
+            if (take) begin
+                rem     <= rem_n;
+                res_cnt <= new_cnt[1:0];
+                if (have_word)
+                    ow_last <= last_beat & (new_cnt == 3'd0);
+                if (last_beat && (new_cnt != 3'd0))
+                    flush_pend <= 1'b1;          // partial residual still to send
+            end else if (flush_pend && out_free) begin
+                ow_last    <= 1'b1;
+                flush_pend <= 1'b0;
+                res_cnt    <= 2'd0;
             end
         end
     end

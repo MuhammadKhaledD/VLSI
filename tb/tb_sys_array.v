@@ -34,12 +34,13 @@ module tb_sys_array;
     reg         clk;
     reg         rst_n;
     reg         en;
-    reg  [63:0] w_in;
-    reg  [7:0]  w_valid;
-    reg  [7:0]  w_clr;
-    reg  [63:0] p_in;
-    reg  [7:0]  p_valid;
-    reg         drain_start;
+    reg  [7:0]  w_in;
+    reg         w_valid;
+    reg         w_clr;
+    reg         w_last;
+    reg         w_lane;
+    reg  [63:0] p0_in;
+    reg  [63:0] p1_in;
     wire [95:0] drain_acc;
     wire        drain_valid;
     reg         drain_ready;
@@ -47,10 +48,10 @@ module tb_sys_array;
     wire        drain_busy;
 
     sys_array dut (
-        .clk(clk), .rst_n(rst_n), .en(en),
+        .clk(clk), .rst_n(rst_n), .srst_n(rst_n), .en(en),
         .w_in(w_in), .w_valid(w_valid), .w_clr(w_clr),
-        .p_in(p_in), .p_valid(p_valid),
-        .drain_start(drain_start),
+        .w_last(w_last), .w_lane(w_lane),
+        .p0_in(p0_in), .p1_in(p1_in),
         .drain_acc(drain_acc), .drain_valid(drain_valid), .drain_ready(drain_ready),
         .drain_done(drain_done), .drain_busy(drain_busy)
     );
@@ -62,12 +63,13 @@ module tb_sys_array;
     // job data and reference
     // ------------------------------------------------------------------------
     integer seed, errors, cyc;
-    integer jn, jk, jo, oy0, ox0, kL;
+    integer jn, jk, jo, oy0, ox0, lphase, stile;
+    reg     cur_lane0;
     reg [7:0] img [0:4095];
     reg [7:0] ker [0:255];
-    reg [23:0] gold_pad [0:63];          // [c*8 + r], zero-padded model
+    reg [23:0] gold_pad [0:63];          // [r*8 + c], zero-padded model
     reg [23:0] gold_dir [0:63];          // direct convolution (valid where active)
-    reg [23:0] cap      [0:63];          // captured [c*8 + r]
+    reg [23:0] cap      [0:63];          // captured [r*8 + c]
 
     function [7:0] px;
         input integer y;
@@ -83,27 +85,29 @@ module tb_sys_array;
         input integer k;
         integer i;
         begin
-            jn = n; jk = k; jo = n - k + 1; kL = k * (k + 7);
+            jn = n; jk = k; jo = n - k + 1;
+            lphase = (k >= 7) ? k : ((k + 8) >> 1);
+            stile  = (k * lphase < 16) ? 16 : (k * lphase);
             for (i = 0; i < n * n; i = i + 1) img[i] = $random(seed);
             for (i = 0; i < k * k; i = i + 1) ker[i] = $random(seed);
-            $display("job N=%0d K=%0d (O=%0d)", n, k, jo);
+            $display("job N=%0d K=%0d (O=%0d, L_phase=%0d, S_tile=%0d)", n, k, jo, lphase, stile);
         end
     endtask
 
     task make_gold;
-        integer c, r, kr, kc, a, d;
+        integer r, c, kr, kc, a, d;
         begin
-            for (c = 0; c < 8; c = c + 1)
-                for (r = 0; r < 8; r = r + 1) begin
+            for (r = 0; r < 8; r = r + 1)
+                for (c = 0; c < 8; c = c + 1) begin
                     a = 0; d = 0;
                     for (kr = 0; kr < jk; kr = kr + 1)
                         for (kc = 0; kc < jk; kc = kc + 1) begin
-                            a = a + px(oy0 + c + kr, ox0 + r + kc) * ker[kr * jk + kc];
-                            if ((oy0 + c) < jo && (ox0 + r) < jo)
-                                d = d + img[(oy0 + c + kr) * jn + (ox0 + r + kc)] * ker[kr * jk + kc];
+                            a = a + px(oy0 + r + kr, ox0 + c + kc) * ker[kr * jk + kc];
+                            if ((oy0 + r) < jo && (ox0 + c) < jo)
+                                d = d + img[(oy0 + r + kr) * jn + (ox0 + c + kc)] * ker[kr * jk + kc];
                         end
-                    gold_pad[c * 8 + r] = a;
-                    gold_dir[c * 8 + r] = d;
+                    gold_pad[r * 8 + c] = a;
+                    gold_dir[r * 8 + c] = d;
                 end
         end
     endtask
@@ -113,33 +117,35 @@ module tb_sys_array;
     // ------------------------------------------------------------------------
     task set_edges;
         input integer t;
-        integer c, r, u, kr, x, kc;
+        integer r, kr, kc, x;
         begin
-            // junk on every lane, then overwrite the valid ones
-            w_in = {$random(seed), $random(seed)};
-            p_in = {$random(seed), $random(seed)};
-            w_clr = $random(seed);
-            w_valid = 8'd0;
-            p_valid = 8'd0;
-            for (c = 0; c < 8; c = c + 1) begin
-                u = t - c;
-                if (u >= 0 && u < kL) begin
-                    kr = u / (jk + 7);
-                    x  = u % (jk + 7);
-                    p_valid[c]        = 1'b1;
-                    p_in[8*c +: 8]    = px(oy0 + c + kr, ox0 + x);
+            w_in    = $random(seed);
+            w_clr   = $random(seed);
+            w_last  = $random(seed);
+            w_lane  = $random(seed);
+            w_valid = 1'b0;
+            p0_in   = {$random(seed), $random(seed)};
+            p1_in   = {$random(seed), $random(seed)};
+
+            if (t >= 0) begin
+                kr = t / lphase;
+                kc = t % lphase;
+                if (kr < jk && kc < jk) begin
+                    w_valid = 1'b1;
+                    w_in    = ker[kr * jk + kc];
+                    w_clr   = (kr == 0 && kc == 0);
+                    w_last  = (kr == jk - 1 && kc == jk - 1);
+                    w_lane  = cur_lane0 ^ (kr & 1);
                 end
-            end
-            for (r = 0; r < 8; r = r + 1) begin
-                u = t - r;
-                if (u >= 0 && u < kL) begin
-                    kr = u / (jk + 7);
-                    x  = u % (jk + 7);
-                    kc = x - r;
-                    if (kc >= 0 && kc < jk) begin
-                        w_valid[r]      = 1'b1;
-                        w_in[8*r +: 8]  = ker[kr * jk + kc];
-                        w_clr[r]        = (kr == 0 && kc == 0);
+                for (r = 0; r < 8; r = r + 1) begin
+                    for (kr = 0; kr < jk; kr = kr + 1) begin
+                        x = t - r - kr * lphase;
+                        if (x >= 0 && x < jk + 7) begin
+                            if ((cur_lane0 ^ (kr & 1)) == 1'b0)
+                                p0_in[8*r +: 8] = px(oy0 + r + kr, ox0 + x);
+                            else
+                                p1_in[8*r +: 8] = px(oy0 + r + kr, ox0 + x);
+                        end
                     end
                 end
             end
@@ -206,7 +212,7 @@ module tb_sys_array;
             if (drain_valid && drain_ready) begin
                 if (beat < 16) begin
                     for (l = 0; l < 4; l = l + 1)
-                        cap[(4 * (beat % 2) + l) * 8 + (7 - beat / 2)] = drain_acc[24*l +: 24];
+                        cap[(7 - (beat % 8)) * 8 + 4 * (beat / 8) + l] = drain_acc[24*l +: 24];
                 end else begin
                     errors = errors + 1;
                     $display("ERROR t=%0t: more than 16 drain beats", $time);
@@ -240,44 +246,39 @@ module tb_sys_array;
         input integer tx;
         input integer pen;
         input integer pdr;
-        integer guard, c, r, act_r, act_c, bad;
+        integer guard, r, c, act_r, act_c, bad, t_end;
         begin
             oy0 = ty; ox0 = tx; p_en = pen; p_dr = pdr;
-            act_c = jo - ty; if (act_c > 8) act_c = 8; if (act_c < 0) act_c = 0;   // output rows
-            act_r = jo - tx; if (act_r > 8) act_r = 8; if (act_r < 0) act_r = 0;   // output cols
+            act_r = jo - ty; if (act_r > 8) act_r = 8; if (act_r < 0) act_r = 0;   // output rows
+            act_c = jo - tx; if (act_c > 8) act_c = 8; if (act_c < 0) act_c = 0;   // output cols
             make_gold;
-            for (c = 0; c < 64; c = c + 1) cap[c] = 24'hxxxxxx;   // no stale results
+            for (r = 0; r < 64; r = r + 1) cap[r] = 24'hxxxxxx;   // no stale results
             $display("  tile (oy0=%0d, ox0=%0d): active %0d x %0d, en/drain_ready %0d/%0d%%",
-                     ty, tx, act_c, act_r, pen, pdr);
+                     ty, tx, act_r, act_c, pen, pdr);
 
-            beat = 0; done_seen = 1'b0; done_expect = 1'b0; exp_drain = 1'b0;
+            beat = 0; done_seen = 1'b0; done_expect = 1'b0; exp_drain = 1'b1;
             pv_d = 1'b0; pr_d = 1'b0;
+            t_end = (jk - 1) * lphase + (jk - 1) + 23;
             @(negedge clk);
             t_idx = 0; feeding = 1'b1;
 
-            // compute: injection window kL + 7 cycles, last MAC before kL + 14
+            // compute through PE(7,7) completion (drain starts automatically at w_last)
             guard = 0;
-            while (t_idx < kL + 20 && guard < 100 * (kL + 40)) begin
+            while (!done_seen && guard < 100 * (t_end + 80)) begin
                 @(posedge clk);
+                if (t_idx >= t_end) begin
+                    @(negedge clk);
+                    feeding = 1'b0;
+                end
                 guard = guard + 1;
             end
             @(negedge clk);
             feeding = 1'b0;
-
-            // drain
-            @(negedge clk);
-            drain_start = 1'b1; exp_drain = 1'b1;
-            @(negedge clk);
-            drain_start = 1'b0;
-            guard = 0;
-            while (!done_seen && guard < 2000) begin
-                @(posedge clk);
-                guard = guard + 1;
-            end
             if (!done_seen) begin
                 errors = errors + 1;
                 $display("ERROR: drain timeout (%0d beats)", beat);
             end
+            exp_drain = 1'b0;
             repeat (4) @(posedge clk);
             if (beat != 16) begin
                 errors = errors + 1;
@@ -286,21 +287,22 @@ module tb_sys_array;
 
             // compare
             bad = 0;
-            for (c = 0; c < 8; c = c + 1)
-                for (r = 0; r < 8; r = r + 1) begin
-                    if (cap[c * 8 + r] !== gold_pad[c * 8 + r]) begin
+            for (r = 0; r < 8; r = r + 1)
+                for (c = 0; c < 8; c = c + 1) begin
+                    if (cap[r * 8 + c] !== gold_pad[r * 8 + c]) begin
                         bad = bad + 1;
                         if (bad <= 8)
                             $display("ERROR tile (%0d,%0d) PE(r=%0d,c=%0d): got %0d expected %0d (padded model)",
-                                     ty, tx, r, c, cap[c * 8 + r], gold_pad[c * 8 + r]);
+                                     ty, tx, r, c, cap[r * 8 + c], gold_pad[r * 8 + c]);
                     end
-                    if ((ty + c) < jo && (tx + r) < jo && cap[c * 8 + r] !== gold_dir[c * 8 + r]) begin
+                    if ((ty + r) < jo && (tx + c) < jo && cap[r * 8 + c] !== gold_dir[r * 8 + c]) begin
                         bad = bad + 1;
                         $display("ERROR tile (%0d,%0d) out(%0d,%0d): got %0d expected %0d (direct conv)",
-                                 ty, tx, ty + c, tx + r, cap[c * 8 + r], gold_dir[c * 8 + r]);
+                                 ty, tx, ty + r, tx + c, cap[r * 8 + c], gold_dir[r * 8 + c]);
                     end
                 end
             errors = errors + bad;
+            cur_lane0 = cur_lane0 ^ (jk & 1);
         end
     endtask
 
@@ -313,9 +315,11 @@ module tb_sys_array;
         feeding = 1'b0; feed_cur = 1'b0; p_en = 100; p_dr = 100;
         exp_drain = 1'b0; done_expect = 1'b0; done_seen = 1'b0;
         pv_d = 1'b0; pr_d = 1'b0; pd_d = 96'd0;
-        jn = 16; jk = 2; jo = 15; oy0 = 0; ox0 = 0; kL = 36;
-        rst_n = 1'b0; en = 1'b0; drain_start = 1'b0; drain_ready = 1'b0;
-        w_in = 64'd0; p_in = 64'd0; w_valid = 8'd0; w_clr = 8'd0; p_valid = 8'd0;
+        jn = 16; jk = 2; jo = 15; oy0 = 0; ox0 = 0; lphase = 5; stile = 16;
+        cur_lane0 = 1'b0;
+        rst_n = 1'b0; en = 1'b0; drain_ready = 1'b0;
+        w_in = 8'd0; w_valid = 1'b0; w_clr = 1'b0; w_last = 1'b0; w_lane = 1'b0;
+        p0_in = 64'd0; p1_in = 64'd0;
 
         repeat (4) @(negedge clk);
         rst_n = 1'b1;
@@ -371,11 +375,15 @@ module tb_sys_array;
             $display("ERROR: largest sum is %0d / %0d", cap[0], cap[63]);
         end
 
-        // asynchronous reset during a drain
+        // asynchronous reset during a drain: drive a quick K=3 tile with drain_ready=0
+        new_job(16, 3);
+        oy0 = 0; ox0 = 0; p_en = 100; p_dr = 0;
+        beat = 0; done_seen = 1'b0; done_expect = 1'b0; exp_drain = 1'b1;
+        pv_d = 1'b0; pr_d = 1'b0;
         @(negedge clk);
-        p_dr = 0; drain_start = 1'b1; exp_drain = 1'b1;
-        @(negedge clk);
-        drain_start = 1'b0;
+        t_idx = 0; feeding = 1'b1;
+        while (!drain_valid && cyc < 500000) @(negedge clk);
+        feeding = 1'b0;
         repeat (3) @(negedge clk);
         if (drain_valid !== 1'b1) begin
             errors = errors + 1;

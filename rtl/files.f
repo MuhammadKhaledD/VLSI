@@ -1,4 +1,6 @@
 rtl/accel_defs.vh
+rtl/rst_sync.v
+rtl/shared_mem.v
 rtl/rescale.v
 rtl/in_unpack.v
 rtl/out_pack.v

@@ -1,28 +1,12 @@
 // ============================================================================
-// kern_mem.v  --  kernel weight memory wrapper (Verilog-2005)
+// kern_mem.v  --  kernel weight controller + 4-byte word cache (Verilog-2005)
 //
-// One sky130_sram_1kbyte_1rw1r_32x256_8 macro (256 x 32 b).  The kernel is
-// stored exactly as it arrives from in_unpack: K*K weights, row-major, packed
-// 4 per word (weight w in word w/4, byte w%4), so weight index
-//     idx = kr*K + kc      (0 .. K*K-1 <= 255)
-// is simply {word = idx[7:2], byte = idx[1:0]}.  K*K <= 256 gives <= 64 words.
-// The packed stream needs no re-alignment: only the last word may be partial
-// (wr_be = 4'b0001 for odd K), and the byte mask is passed on as wmask.
-//
-// One port only: writes and reads both use macro port 0 (1rw); port 1 is
-// unused and its clock is tied low.  The two never overlap: the feeder reads
-// weights only after `loaded` (ctrl_job starts no tile before kern_loaded), and
-// the next job's kernel is written only after that job is accepted, which is
-// after the current job's done.  A port whose clock does not toggle draws no
-// clock-pin power (the .lib charges that energy on every edge, selected or not).
-//
-// Write (from in_unpack): auto-incrementing word address, 0 on job_start.
-//   wr_ready is always 1.
-//   `loaded` goes high the cycle after the last word (wr_last) was accepted.
-// Read (for tile_feeder), macro port 0 with web0 = 1:
-//   rd_req / rd_idx are sampled at edge E0; rd_valid is high in the cycle after
-//   E0 and rd_wgt = selected byte of the macro output, valid before edge E1
-//   (the consumer samples rd_valid / rd_wgt at E1).  One read per cycle.
+// Backed by shared_mem words 192..255 (64 words = 256 bytes, K <= 16).
+//   * Write side: 1-word input skid isolates in_data/in_valid from SRAM pins;
+//     streams at 1 word/cycle unless out_buf writes simultaneously on Port 0.
+//   * Read side: 1-word (32-bit) cache eliminates 75% of SRAM reads during
+//     sequential kernel streaming (miss on idx%4==0, cache hit on idx%4==1..3),
+//     plus same-cycle forwarding from miss response on back-to-back reads.
 // ============================================================================
 `ifndef ACCEL_DEFS_VH
 `include "accel_defs.vh"
@@ -31,78 +15,135 @@
 module kern_mem (
     input  wire                 clk,
     input  wire                 rst_n,
+    input  wire                 srst_n,
     input  wire                 job_start,
-    // write side (in_unpack kern_wr_*)
+    // write side (from in_unpack kern_wr_*)
     input  wire [`WORD_W-1:0]   wr_data,
     input  wire [3:0]           wr_be,
     input  wire                 wr_last,
     input  wire                 wr_valid,
     output wire                 wr_ready,
-    // read side (tile_feeder)
+    // read side (from tile_feeder)
     input  wire                 rd_req,
     input  wire [7:0]           rd_idx,
+    output wire                 rd_ready,
     output wire                 rd_valid,
     output wire [`WGT_W-1:0]    rd_wgt,
     // status
-    output wire                 loaded
+    output wire                 loaded,
+    // shared_mem interface
+    output wire                 k_wr_req,
+    output wire [5:0]           k_wr_addr,
+    output wire [31:0]          k_wr_data,
+    output wire [3:0]           k_wr_wmask,
+    input  wire                 k_wr_gnt,
+    output wire                 k_rd_req,
+    output wire [5:0]           k_rd_addr,
+    input  wire                 k_rd_gnt,
+    input  wire [31:0]          k_rd_data
 );
 
-    reg [7:0] waddr;
-    reg       loaded_r;
-    reg       rd_v;
-    reg [1:0] sel_q;
+    // ---- 1-word write skid buffer ------------------------------------------
+    reg        sk_v, sk_last;
+    reg [31:0] sk_data;
+    reg [3:0]  sk_be;
+    reg [5:0]  waddr;
+    reg        loaded_r;
 
-    assign wr_ready = 1'b1;
-    wire wr_en = wr_valid & wr_ready;
+    wire wr_consume = sk_v & k_wr_gnt;
+    assign wr_ready = ~loaded_r & (~sk_v | (~sk_last & k_wr_gnt));
+    wire wr_take    = wr_valid & wr_ready;
 
-    // shared port 0: a write (load) or a read (feed), never both in one cycle
-    wire [7:0]         p0_addr = wr_en ? waddr : {2'b00, rd_idx[7:2]};
-    wire [`WORD_W-1:0] dout0;
-
-    sky130_sram_1kbyte_1rw1r_32x256_8 u_sram (
-        .clk0   (clk),
-        .csb0   (~(wr_en | rd_req)),
-        .web0   (~wr_en),
-        .wmask0 (wr_be),
-        .addr0  (p0_addr),
-        .din0   (wr_data),
-        .dout0  (dout0),
-        .clk1   (1'b0),              // port 1 unused: clock tied low
-        .csb1   (1'b1),
-        .addr1  (8'd0),
-        .dout1  ()
-    );
-
-`ifndef SYNTHESIS
-    always @(posedge clk) begin
-        if (rst_n && wr_en && rd_req)
-            $display("ERROR t=%0t: kern_mem: read and write in the same cycle", $time);
-    end
-`endif
+    assign k_wr_req   = sk_v;
+    assign k_wr_addr  = waddr;
+    assign k_wr_data  = sk_data;
+    assign k_wr_wmask = sk_be;
 
     always @(`ACCEL_RST_SENS) begin
-        if (!rst_n) begin
-            waddr    <= 8'd0;
-            loaded_r <= 1'b0;
-            rd_v     <= 1'b0;
+        if (!rst_n) loaded_r <= 1'b0;
+        else if (job_start) loaded_r <= 1'b0;
+        else if (wr_consume && sk_last) loaded_r <= 1'b1;
+    end
+
+    always @(posedge clk) begin
+        if (!srst_n) begin
+            sk_v    <= 1'b0;
+            sk_last <= 1'b0;
+            waddr   <= 6'd0;
+        end else if (job_start) begin
+            sk_v    <= 1'b0;
+            sk_last <= 1'b0;
+            waddr   <= 6'd0;
         end else begin
-            rd_v <= rd_req;
-            if (job_start) begin
-                waddr    <= 8'd0;
-                loaded_r <= 1'b0;
-            end else if (wr_en) begin
-                waddr <= waddr + 8'd1;
-                if (wr_last) loaded_r <= 1'b1;
+            if (wr_consume)
+                waddr <= waddr + 6'd1;
+            if (wr_take) begin
+                sk_v    <= 1'b1;
+                sk_last <= wr_last;
+            end else if (wr_consume) begin
+                sk_v    <= 1'b0;
+                sk_last <= 1'b0;
             end
+        end
+        if (wr_take) begin
+            sk_data <= wr_data;
+            sk_be   <= wr_be;
         end
     end
 
-    always @(posedge clk) sel_q <= rd_idx[1:0];
+    assign loaded = loaded_r;
 
-    assign rd_valid = rd_v;
-    assign rd_wgt   = (sel_q == 2'd0) ? dout0[7:0]   :
-                      (sel_q == 2'd1) ? dout0[15:8]  :
-                      (sel_q == 2'd2) ? dout0[23:16] : dout0[31:24];
-    assign loaded   = loaded_r;
+    // ---- 1-word (4-byte) read cache + same-word forwarding -----------------
+    reg        cache_v;
+    reg [5:0]  cache_tag;
+    reg [31:0] cache_data;
+
+    reg        hit_q, miss_q;
+    reg [1:0]  sel_q;
+    reg [5:0]  miss_tag_q;
+    reg [31:0] hit_word_q;
+
+    wire       miss_fwd  = miss_q & (rd_idx[7:2] == miss_tag_q);
+    wire       cache_hit = (cache_v & (rd_idx[7:2] == cache_tag)) | miss_fwd;
+    wire [31:0] fwd_word = miss_fwd ? k_rd_data : cache_data;
+
+    assign k_rd_req  = rd_req & ~cache_hit;
+    assign k_rd_addr = rd_idx[7:2];
+    assign rd_ready  = ~rd_req | cache_hit | k_rd_gnt;
+
+    wire rd_take_hit  = rd_req & cache_hit;
+    wire rd_take_miss = k_rd_req & k_rd_gnt;
+
+    always @(`ACCEL_RST_SENS) begin
+        if (!rst_n) begin
+            hit_q  <= 1'b0;
+            miss_q <= 1'b0;
+        end else if (job_start) begin
+            hit_q  <= 1'b0;
+            miss_q <= 1'b0;
+        end else begin
+            hit_q  <= rd_take_hit;
+            miss_q <= rd_take_miss;
+        end
+    end
+
+    always @(posedge clk) begin
+        if (!srst_n || job_start) begin
+            cache_v <= 1'b0;
+        end else if (miss_q) begin
+            cache_v    <= 1'b1;
+            cache_tag  <= miss_tag_q;
+            cache_data <= k_rd_data;
+        end
+        if (rd_take_hit)  hit_word_q <= fwd_word;
+        if (rd_take_miss) miss_tag_q <= rd_idx[7:2];
+        if (rd_take_hit || rd_take_miss) sel_q <= rd_idx[1:0];
+    end
+
+    wire [31:0] out_word = miss_q ? k_rd_data : hit_word_q;
+    assign rd_valid = hit_q | miss_q;
+    assign rd_wgt   = (sel_q == 2'd0) ? out_word[7:0]   :
+                      (sel_q == 2'd1) ? out_word[15:8]  :
+                      (sel_q == 2'd2) ? out_word[23:16] : out_word[31:24];
 
 endmodule

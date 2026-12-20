@@ -42,7 +42,7 @@ module tb_in_unpack;
     wire        busy;
 
     in_unpack dut (
-        .clk(clk), .rst_n(rst_n),
+        .clk(clk), .rst_n(rst_n), .srst_n(rst_n),
         .job_start(job_start), .cfg_n(cfg_n), .cfg_k(cfg_k),
         .in_data(in_data), .in_valid(in_valid), .in_ready(in_ready),
         .kern_wr_data(kern_wr_data), .kern_wr_be(kern_wr_be),

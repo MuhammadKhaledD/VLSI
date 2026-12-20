@@ -1,3 +1,4 @@
+// conv_accel.v -- top level, base version (Verilog-2005)
 `ifndef ACCEL_DEFS_VH
 `include "accel_defs.vh"
 `endif
@@ -27,8 +28,15 @@ module conv_accel (
 );
 
     // -------------------------------------------------------------------------
-    // Job acceptance & configuration latching
+    // Reset bridge & job acceptance
     // -------------------------------------------------------------------------
+    wire       sync_rst_n;
+    rst_sync u_rst_sync (
+        .clk        (clk),
+        .rst_n      (rst_n),
+        .sync_rst_n (sync_rst_n)
+    );
+
     wire       ctrl_ready;
     wire       accept;
     wire [6:0] o_calc;
@@ -44,8 +52,8 @@ module conv_accel (
     reg [7:0] cfg_m_r;
     reg [4:0] cfg_s_r;
 
-    always @(`ACCEL_RST_SENS) begin
-        if (!rst_n) begin
+    always @(posedge clk) begin
+        if (!sync_rst_n) begin
             cfg_n_r <= 7'd0;
             cfg_k_r <= 5'd0;
             cfg_o_r <= 6'd0;
@@ -81,29 +89,52 @@ module conv_accel (
 
     wire        kern_rd_req;
     wire [7:0]  kern_rd_idx;
+    wire        kern_rd_ready;
     wire        kern_rd_valid;
     wire [7:0]  kern_rd_wgt;
     wire        kern_loaded;
 
-    wire [7:0]   img_rq_valid;
-    wire [47:0]  img_rq_y;
-    wire [31:0]  img_rq_wx;
-    wire [7:0]   img_rq_urgent;
-    wire [7:0]   img_rsp_take;
-    wire [7:0]   img_rq_ready;
-    wire [7:0]   img_rsp_valid;
-    wire [255:0] img_rsp_data;
-    wire [6:0]   img_rows_avail;
-    wire         img_loaded;
-    wire         img_load_done;
+    wire        sm_k_wr_req, sm_k_wr_gnt;
+    wire [5:0]  sm_k_wr_addr;
+    wire [31:0] sm_k_wr_data;
+    wire [3:0]  sm_k_wr_wmask;
+    wire        sm_k_rd_req, sm_k_rd_gnt;
+    wire [5:0]  sm_k_rd_addr;
+    wire [31:0] sm_k_rd_data;
+
+    wire        sm_ob_wr_req;
+    wire [8:0]  sm_ob_wr_addr;
+    wire [31:0] sm_ob_wr_data;
+    wire [3:0]  sm_ob_wr_wmask;
+    wire        sm_ob_rd_req;
+    wire [8:0]  sm_ob_rd_addr;
+    wire [31:0] sm_ob_rd_data;
+
+    wire        sm_img_wr_req, sm_img_wr_gnt;
+    wire [7:0]  sm_img_wr_addr;
+    wire [31:0] sm_img_wr_data;
+    wire [3:0]  sm_img_wr_wmask;
+    wire        sm_img_rd0_req, sm_img_rd0_gnt;
+    wire [7:0]  sm_img_rd0_addr;
+    wire [31:0] sm_img_rd0_data;
+    wire        sm_img_rd1_req, sm_img_rd1_gnt;
+    wire [7:0]  sm_img_rd1_addr;
+    wire [31:0] sm_img_rd1_data;
+
+    wire [6:0]  img_rows_avail;
+    wire        img_row_release;
+    wire [3:0]  img_row_rel_cnt;
+    wire        img_loaded;
+    wire        img_load_done;
 
     wire        arr_en;
-    wire [63:0] arr_w_in;
-    wire [7:0]  arr_w_valid;
-    wire [7:0]  arr_w_clr;
-    wire [63:0] arr_p_in;
-    wire [7:0]  arr_p_valid;
-    wire        drain_start;
+    wire [7:0]  arr_w_in;
+    wire        arr_w_valid;
+    wire        arr_w_clr;
+    wire        arr_w_last;
+    wire        arr_w_lane;
+    wire [63:0] arr_p0_in;
+    wire [63:0] arr_p1_in;
     wire        feeder_busy;
 
     wire [95:0] drain_acc;
@@ -114,8 +145,10 @@ module conv_accel (
 
     wire [31:0] rescaled_pix;
     wire        rescaled_valid;
+    wire        obuf_wr_ready;
 
     wire        obuf_wr_done;
+    wire        obuf_band_wr_done;
     wire [31:0] obuf_pix_data;
     wire [2:0]  obuf_pix_cnt;
     wire        obuf_pix_valid;
@@ -123,9 +156,13 @@ module conv_accel (
     wire        opack_pix_ready;
     wire        opack_done;
 
-    wire        tile_start;
+    wire        tile_req;
+    wire        tile_ack;
     wire [5:0]  tile_oy0;
     wire [5:0]  tile_ox0;
+    wire        tile_fold;
+    wire        tile_last_in_band;
+    wire [3:0]  tile_band_rows;
     wire        band_start;
     wire [3:0]  band_rows;
 
@@ -135,6 +172,7 @@ module conv_accel (
     in_unpack u_in_unpack (
         .clk           (clk),
         .rst_n         (rst_n),
+        .srst_n        (sync_rst_n),
         .job_start     (accept),
         .cfg_n         (cfg_image_size),
         .cfg_k         (cfg_kernel_size),
@@ -154,95 +192,157 @@ module conv_accel (
         .busy          (unpack_busy)
     );
 
+    shared_mem u_shared_mem (
+        .clk          (clk),
+        .rst_n        (rst_n),
+        .ob_wr_req    (sm_ob_wr_req),
+        .ob_wr_addr   (sm_ob_wr_addr),
+        .ob_wr_data   (sm_ob_wr_data),
+        .ob_wr_wmask  (sm_ob_wr_wmask),
+        .img_wr_req   (sm_img_wr_req),
+        .img_wr_addr  (sm_img_wr_addr),
+        .img_wr_data  (sm_img_wr_data),
+        .img_wr_wmask (sm_img_wr_wmask),
+        .img_wr_gnt   (sm_img_wr_gnt),
+        .k_wr_req     (sm_k_wr_req),
+        .k_wr_addr    (sm_k_wr_addr),
+        .k_wr_data    (sm_k_wr_data),
+        .k_wr_wmask   (sm_k_wr_wmask),
+        .k_wr_gnt     (sm_k_wr_gnt),
+        .ob_rd_req    (sm_ob_rd_req),
+        .ob_rd_addr   (sm_ob_rd_addr),
+        .ob_rd_data   (sm_ob_rd_data),
+        .k_rd_req     (sm_k_rd_req),
+        .k_rd_addr    (sm_k_rd_addr),
+        .k_rd_gnt     (sm_k_rd_gnt),
+        .k_rd_data    (sm_k_rd_data),
+        .img_rd0_req  (sm_img_rd0_req),
+        .img_rd0_addr (sm_img_rd0_addr),
+        .img_rd0_gnt  (sm_img_rd0_gnt),
+        .img_rd0_data (sm_img_rd0_data),
+        .img_rd1_req  (sm_img_rd1_req),
+        .img_rd1_addr (sm_img_rd1_addr),
+        .img_rd1_gnt  (sm_img_rd1_gnt),
+        .img_rd1_data (sm_img_rd1_data)
+    );
+
     kern_mem u_kern_mem (
-        .clk       (clk),
-        .rst_n     (rst_n),
-        .job_start (accept),
-        .wr_data   (kern_wr_data),
-        .wr_be     (kern_wr_be),
-        .wr_last   (kern_wr_last),
-        .wr_valid  (kern_wr_valid),
-        .wr_ready  (kern_wr_ready),
-        .rd_req    (kern_rd_req),
-        .rd_idx    (kern_rd_idx),
-        .rd_valid  (kern_rd_valid),
-        .rd_wgt    (kern_rd_wgt),
-        .loaded    (kern_loaded)
+        .clk        (clk),
+        .rst_n      (rst_n),
+        .srst_n     (sync_rst_n),
+        .job_start  (accept),
+        .wr_data    (kern_wr_data),
+        .wr_be      (kern_wr_be),
+        .wr_last    (kern_wr_last),
+        .wr_valid   (kern_wr_valid),
+        .wr_ready   (kern_wr_ready),
+        .rd_req     (kern_rd_req),
+        .rd_idx     (kern_rd_idx),
+        .rd_ready   (kern_rd_ready),
+        .rd_valid   (kern_rd_valid),
+        .rd_wgt     (kern_rd_wgt),
+        .loaded     (kern_loaded),
+        .k_wr_req   (sm_k_wr_req),
+        .k_wr_addr  (sm_k_wr_addr),
+        .k_wr_data  (sm_k_wr_data),
+        .k_wr_wmask (sm_k_wr_wmask),
+        .k_wr_gnt   (sm_k_wr_gnt),
+        .k_rd_req   (sm_k_rd_req),
+        .k_rd_addr  (sm_k_rd_addr),
+        .k_rd_gnt   (sm_k_rd_gnt),
+        .k_rd_data  (sm_k_rd_data)
     );
 
     img_mem u_img_mem (
-        .clk         (clk),
-        .rst_n       (rst_n),
-        .job_start   (accept),
-        .cfg_n       (cfg_image_size),
-        .wr_data     (img_wr_data),
-        .wr_be       (img_wr_be),
-        .wr_last     (img_wr_last),
-        .wr_valid    (img_wr_valid),
-        .wr_ready    (img_wr_ready),
-        .rq_valid    (img_rq_valid),
-        .rq_y        (img_rq_y),
-        .rq_wx       (img_rq_wx),
-        .rq_urgent   (img_rq_urgent),
-        .rsp_take    (img_rsp_take),
-        .rq_ready    (img_rq_ready),
-        .rsp_valid   (img_rsp_valid),
-        .rsp_data    (img_rsp_data),
-        .rows_avail  (img_rows_avail),
-        .row_release (1'b0),
-        .loaded      (img_loaded),
-        .load_done   (img_load_done)
+        .clk          (clk),
+        .rst_n        (rst_n),
+        .srst_n       (sync_rst_n),
+        .job_start    (accept),
+        .cfg_n        (cfg_image_size),
+        .wr_data      (img_wr_data),
+        .wr_be        (img_wr_be),
+        .wr_last      (img_wr_last),
+        .wr_valid     (img_wr_valid),
+        .wr_ready     (img_wr_ready),
+        .img_wr_req   (sm_img_wr_req),
+        .img_wr_addr  (sm_img_wr_addr),
+        .img_wr_data  (sm_img_wr_data),
+        .img_wr_wmask (sm_img_wr_wmask),
+        .img_wr_gnt   (sm_img_wr_gnt),
+        .rows_avail   (img_rows_avail),
+        .row_release  (img_row_release),
+        .row_rel_cnt  (img_row_rel_cnt),
+        .loaded       (img_loaded),
+        .load_done    (img_load_done)
     );
 
     tile_feeder u_tile_feeder (
-        .clk         (clk),
-        .rst_n       (rst_n),
-        .tile_start  (tile_start),
-        .tile_oy0    (tile_oy0),
-        .tile_ox0    (tile_ox0),
-        .cfg_n       (cfg_n_r),
-        .cfg_k       (cfg_k_r),
-        .rd_req      (kern_rd_req),
-        .rd_idx      (kern_rd_idx),
-        .rd_wgt      (kern_rd_wgt),
-        .rq_valid    (img_rq_valid),
-        .rq_y        (img_rq_y),
-        .rq_wx       (img_rq_wx),
-        .rq_urgent   (img_rq_urgent),
-        .rsp_take    (img_rsp_take),
-        .rq_ready    (img_rq_ready),
-        .rsp_data    (img_rsp_data),
-        .drain_busy  (drain_busy),
-        .arr_en      (arr_en),
-        .arr_w_in    (arr_w_in),
-        .arr_w_valid (arr_w_valid),
-        .arr_w_clr   (arr_w_clr),
-        .arr_p_in    (arr_p_in),
-        .arr_p_valid (arr_p_valid),
-        .drain_start (drain_start),
-        .busy        (feeder_busy)
+        .clk               (clk),
+        .rst_n             (rst_n),
+        .srst_n            (sync_rst_n),
+        .job_start         (accept),
+        .cfg_n             (cfg_image_size),
+        .cfg_k             (cfg_kernel_size),
+        .cfg_o             (o_next),
+        .kern_loaded       (kern_loaded),
+        .tile_req          (tile_req),
+        .tile_oy0          (tile_oy0),
+        .tile_ox0          (tile_ox0),
+        .tile_fold         (tile_fold),
+        .tile_last_in_band (tile_last_in_band),
+        .tile_ack          (tile_ack),
+        .band_rd_done      (img_row_release),
+        .band_rd_cnt       (img_row_rel_cnt),
+        .drain_done        (drain_done),
+        .kern_rd_req       (kern_rd_req),
+        .kern_rd_idx       (kern_rd_idx),
+        .kern_rd_ready     (kern_rd_ready),
+        .kern_rd_valid     (kern_rd_valid),
+        .kern_rd_wgt       (kern_rd_wgt),
+        .img_rd0_req       (sm_img_rd0_req),
+        .img_rd0_addr      (sm_img_rd0_addr),
+        .img_rd0_gnt       (sm_img_rd0_gnt),
+        .img_rd0_data      (sm_img_rd0_data),
+        .img_rd1_req       (sm_img_rd1_req),
+        .img_rd1_addr      (sm_img_rd1_addr),
+        .img_rd1_gnt       (sm_img_rd1_gnt),
+        .img_rd1_data      (sm_img_rd1_data),
+        .arr_en            (arr_en),
+        .arr_w_in          (arr_w_in),
+        .arr_w_valid       (arr_w_valid),
+        .arr_w_clr         (arr_w_clr),
+        .arr_w_last        (arr_w_last),
+        .arr_w_lane        (arr_w_lane),
+        .arr_p0_in         (arr_p0_in),
+        .arr_p1_in         (arr_p1_in),
+        .drain_valid       (drain_valid),
+        .drain_ready       (rescale_in_ready),
+        .busy              (feeder_busy)
     );
 
     sys_array u_sys_array (
         .clk         (clk),
         .rst_n       (rst_n),
+        .srst_n      (sync_rst_n),
         .en          (arr_en),
         .w_in        (arr_w_in),
         .w_valid     (arr_w_valid),
         .w_clr       (arr_w_clr),
-        .p_in        (arr_p_in),
-        .p_valid     (arr_p_valid),
-        .drain_start (drain_start),
-        .drain_ready (rescale_in_ready),
+        .w_last      (arr_w_last),
+        .w_lane      (arr_w_lane),
+        .p0_in       (arr_p0_in),
+        .p1_in       (arr_p1_in),
         .drain_acc   (drain_acc),
         .drain_valid (drain_valid),
+        .drain_ready (rescale_in_ready),
         .drain_done  (drain_done),
         .drain_busy  (drain_busy)
     );
 
-    rescale u_rescale (
+    rescale #(.HALF_LANE(1)) u_rescale (
         .clk       (clk),
         .rst_n     (rst_n),
+        .srst_n    (sync_rst_n),
         .acc_in    (drain_acc),
         .cfg_m     (cfg_m_r),
         .cfg_s     (cfg_s_r),
@@ -250,30 +350,45 @@ module conv_accel (
         .in_ready  (rescale_in_ready),
         .pix_out   (rescaled_pix),
         .out_valid (rescaled_valid),
-        .out_ready (1'b1)
+        .out_ready (obuf_wr_ready)
     );
 
     out_buf u_out_buf (
-        .clk        (clk),
-        .rst_n      (rst_n),
-        .tile_start (tile_start),
-        .tile_ox0   (tile_ox0),
-        .wr_data    (rescaled_pix),
-        .wr_valid   (rescaled_valid),
-        .wr_done    (obuf_wr_done),
-        .band_start (band_start),
-        .band_rows  (band_rows),
-        .o_cols     (cfg_o_r),
-        .pix_data   (obuf_pix_data),
-        .pix_cnt    (obuf_pix_cnt),
-        .pix_valid  (obuf_pix_valid),
-        .pix_ready  (opack_pix_ready),
-        .band_done  (obuf_band_done)
+        .clk               (clk),
+        .rst_n             (rst_n),
+        .srst_n            (sync_rst_n),
+        .tile_ack          (tile_ack),
+        .tile_ox0          (tile_ox0),
+        .tile_fold         (tile_fold),
+        .tile_last_in_band (tile_last_in_band),
+        .tile_band_rows    (tile_band_rows),
+        .tile_o_cols       (cfg_o_r),
+        .wr_data           (rescaled_pix),
+        .wr_valid          (rescaled_valid),
+        .wr_ready          (obuf_wr_ready),
+        .wr_done           (obuf_wr_done),
+        .band_wr_done      (obuf_band_wr_done),
+        .band_start        (band_start),
+        .band_rows         (band_rows),
+        .o_cols            (cfg_o_r),
+        .pix_data          (obuf_pix_data),
+        .pix_cnt           (obuf_pix_cnt),
+        .pix_valid         (obuf_pix_valid),
+        .pix_ready         (opack_pix_ready),
+        .band_done         (obuf_band_done),
+        .ob_wr_req         (sm_ob_wr_req),
+        .ob_wr_addr        (sm_ob_wr_addr),
+        .ob_wr_data        (sm_ob_wr_data),
+        .ob_wr_wmask       (sm_ob_wr_wmask),
+        .ob_rd_req         (sm_ob_rd_req),
+        .ob_rd_addr        (sm_ob_rd_addr),
+        .ob_rd_data        (sm_ob_rd_data)
     );
 
-   out_pack u_out_pack (
+    out_pack u_out_pack (
         .clk       (clk),
         .rst_n     (rst_n),
+        .srst_n    (sync_rst_n),
         .job_start (accept),
         .cfg_o     (o_next),
         .pix_data  (obuf_pix_data),
@@ -287,24 +402,29 @@ module conv_accel (
     );
 
     ctrl_job u_ctrl_job (
-        .clk         (clk),
-        .rst_n       (rst_n),
-        .accept      (accept),
-        .job_n       (cfg_n_r),
-        .job_k       (cfg_k_r),
-        .job_o       (cfg_o_r),
-        .kern_loaded (kern_loaded),
-        .rows_avail  (img_rows_avail),
-        .wr_done     (obuf_wr_done),
-        .band_done   (obuf_band_done),
-        .pack_done   (opack_done),
-        .ready       (ctrl_ready),
-        .done        (done),
-        .tile_start  (tile_start),
-        .tile_oy0    (tile_oy0),
-        .tile_ox0    (tile_ox0),
-        .band_start  (band_start),
-        .band_rows   (band_rows)
+        .clk               (clk),
+        .rst_n             (rst_n),
+        .srst_n            (sync_rst_n),
+        .accept            (accept),
+        .job_n             (cfg_n_r),
+        .job_k             (cfg_k_r),
+        .job_o             (cfg_o_r),
+        .kern_loaded       (kern_loaded),
+        .rows_avail        (img_rows_avail),
+        .tile_ack          (tile_ack),
+        .band_wr_done      (obuf_band_wr_done),
+        .band_done         (obuf_band_done),
+        .pack_done         (opack_done),
+        .ready             (ctrl_ready),
+        .done              (done),
+        .tile_req          (tile_req),
+        .tile_oy0          (tile_oy0),
+        .tile_ox0          (tile_ox0),
+        .tile_fold         (tile_fold),
+        .tile_last_in_band (tile_last_in_band),
+        .tile_band_rows    (tile_band_rows),
+        .band_start        (band_start),
+        .band_rows         (band_rows)
     );
 
 endmodule

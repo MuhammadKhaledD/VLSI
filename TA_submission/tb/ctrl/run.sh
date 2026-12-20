@@ -39,5 +39,5 @@ run() {
     fi
 }
 
-run tb_ctrl_unit TB_CTRL_UNIT tb/ctrl/tb_ctrl_unit.v $CTRL_JOB $OUT_BUF rtl/out_pack.v $MODELS
+run tb_ctrl_unit TB_CTRL_UNIT tb/ctrl/tb_ctrl_unit.v $CTRL_JOB $OUT_BUF rtl/shared_mem.v rtl/rst_sync.v rtl/out_pack.v $MODELS
 run tb_ctrl_sys  TB_CTRL_SYS  -s tb_ctrl_sys tb/ctrl/tb_ctrl_sys.v $RTL $MODELS

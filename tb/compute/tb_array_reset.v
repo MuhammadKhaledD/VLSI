@@ -19,11 +19,9 @@ module tb_array_reset;
 
     reg                       rst_n;
     reg                       en;
-    reg  [8*`WGT_W-1:0]       w_in;
-    reg  [7:0]                w_valid, w_clr;
-    reg  [8*`PIX_W-1:0]       p_in;
-    reg  [7:0]                p_valid;
-    reg                       drain_start;
+    reg  [`WGT_W-1:0]         w_in;
+    reg                       w_valid, w_clr, w_last, w_lane;
+    reg  [8*`PIX_W-1:0]       p0_in, p1_in;
     wire [`LANES*`ACC_W-1:0]  drain_acc;
     wire                      drain_valid, drain_ready, drain_done, drain_busy;
     reg  [`M_W-1:0]           cfg_m;
@@ -33,16 +31,17 @@ module tb_array_reset;
     reg                       out_ready;
 
     sys_array u_arr (
-        .clk(clk), .rst_n(rst_n), .en(en),
+        .clk(clk), .rst_n(rst_n), .srst_n(rst_n), .en(en),
         .w_in(w_in), .w_valid(w_valid), .w_clr(w_clr),
-        .p_in(p_in), .p_valid(p_valid),
-        .drain_start(drain_start), .drain_acc(drain_acc),
+        .w_last(w_last), .w_lane(w_lane),
+        .p0_in(p0_in), .p1_in(p1_in),
+        .drain_acc(drain_acc),
         .drain_valid(drain_valid), .drain_ready(drain_ready),
         .drain_done(drain_done), .drain_busy(drain_busy)
     );
 
     rescale u_res (
-        .clk(clk), .rst_n(rst_n),
+        .clk(clk), .rst_n(rst_n), .srst_n(rst_n),
         .acc_in(drain_acc), .cfg_m(cfg_m), .cfg_s(cfg_s),
         .in_valid(drain_valid), .in_ready(drain_ready),
         .pix_out(pix_out), .out_valid(out_valid), .out_ready(out_ready)
@@ -92,22 +91,22 @@ module tb_array_reset;
             end
             if (drain_done === 1'b1) done_cnt = done_cnt + 1;
             if (drain_valid && drain_ready) begin
-                mi = in_beat / 2;
-                mh = in_beat % 2;
+                mi = 7 - (in_beat % 8);
+                mh = in_beat / 8;
                 for (ml = 0; ml < `LANES; ml = ml + 1)
-                    if (drain_acc[ml*`ACC_W +: `ACC_W] !== gold[7-mi][4*mh+ml]) begin
+                    if (drain_acc[ml*`ACC_W +: `ACC_W] !== gold[mi][4*mh+ml]) begin
                         errors = errors + 1;
                         $display("ERROR: job %0d beat %0d lane %0d acc %h expected %h", jobs,
-                                 in_beat, ml, drain_acc[ml*`ACC_W +: `ACC_W], gold[7-mi][4*mh+ml]);
+                                 in_beat, ml, drain_acc[ml*`ACC_W +: `ACC_W], gold[mi][4*mh+ml]);
                     end
                 in_beat = in_beat + 1;
             end
             if (out_valid && out_ready) begin
-                mi = out_beat / 2;
-                mh = out_beat % 2;
+                mi = 7 - (out_beat % 8);
+                mh = out_beat / 8;
                 for (ml = 0; ml < `LANES; ml = ml + 1)
                     if (pix_out[ml*`PIX_W +: `PIX_W] !==
-                        ref_pix(gold[7-mi][4*mh+ml], cfg_m, cfg_s)) begin
+                        ref_pix(gold[mi][4*mh+ml], cfg_m, cfg_s)) begin
                         errors = errors + 1;
                         $display("ERROR: job %0d beat %0d lane %0d pix %h", jobs,
                                  out_beat, ml, pix_out[ml*`PIX_W +: `PIX_W]);
@@ -119,42 +118,46 @@ module tb_array_reset;
 
     task idle_edges;
         begin
-            w_valid = 8'd0; w_clr = 8'd0; p_valid = 8'd0;
-            w_in = {8{8'd0}}; p_in = {8{8'd0}};
+            w_valid = 1'b0; w_clr = 1'b0; w_last = 1'b0; w_lane = 1'b0;
+            w_in = 8'd0; p0_in = {8{8'd0}}; p1_in = {8{8'd0}};
         end
     endtask
 
     task junk_edges;                // must be ignored while en = 0
         begin
-            w_in = {$random(seed), $random(seed)};
-            p_in = {$random(seed), $random(seed)};
-            w_valid = $random(seed); w_clr = $random(seed); p_valid = $random(seed);
+            w_in   = $random(seed);
+            w_valid = $random(seed); w_clr = $random(seed);
+            w_last  = $random(seed); w_lane = $random(seed);
+            p0_in  = {$random(seed), $random(seed)};
+            p1_in  = {$random(seed), $random(seed)};
         end
     endtask
 
     task set_edges;
         input integer t;
         input integer k;
-        integer c, r, q, kr, kc, len;
+        integer r, kr, kc, x, len;
         begin
-            len = k + 7;
-            idle_edges;
-            for (c = 0; c < 8; c = c + 1) begin
-                q = t - c;
-                if (q >= 0 && q < k * len) begin
-                    p_valid[c] = 1'b1;
-                    p_in[c*8 +: 8] = img[c + q / len][q % len];
-                end
+            len = (k >= 7) ? k : ((k + 8) >> 1);
+            junk_edges;
+            w_valid = 1'b0;
+            kr = t / len;
+            kc = t % len;
+            if (kr < k && kc < k) begin
+                w_valid = 1'b1;
+                w_clr   = (kr == 0 && kc == 0);
+                w_last  = (kr == k - 1 && kc == k - 1);
+                w_lane  = kr & 1;
+                w_in    = wgt[kr][kc];
             end
             for (r = 0; r < 8; r = r + 1) begin
-                q = t - 2 * r;
-                if (q >= 0) begin
-                    kr = q / len;
-                    kc = q % len;           // q = t - 2r = kr*L + kc
-                    if (kr < k && kc < k) begin
-                        w_valid[r] = 1'b1;
-                        w_clr[r]   = (kr == 0 && kc == 0);
-                        w_in[r*8 +: 8] = wgt[kr][kc];
+                for (kr = 0; kr < k; kr = kr + 1) begin
+                    x = t - r - kr * len;
+                    if (x >= 0 && x < k + 7) begin
+                        if ((kr & 1) == 0)
+                            p0_in[r*8 +: 8] = img[r + kr][x];
+                        else
+                            p1_in[r*8 +: 8] = img[r + kr][x];
                     end
                 end
             end
@@ -188,7 +191,7 @@ module tb_array_reset;
                     sum = 0;
                     for (a = 0; a < k; a = a + 1)
                         for (b = 0; b < k; b = b + 1)
-                            sum = sum + wgt[a][b] * img[c + a][r + b];
+                            sum = sum + wgt[a][b] * img[r + a][c + b];
                     gold[r][c] = sum;
                 end
         end
@@ -197,7 +200,7 @@ module tb_array_reset;
     task do_reset;                  // asserted and released between clock edges
         begin
             #2 rst_n = 1'b0;
-            en = 1'b0; drain_start = 1'b0;
+            en = 1'b0;
             idle_edges;
             repeat (3) @(negedge clk);
             #2 rst_n = 1'b1;
@@ -213,13 +216,14 @@ module tb_array_reset;
         input integer s;
         input integer stall_pct;
         input integer abort_at;
-        integer t, t_end, cyc, last_stall;
+        integer t, t_end, lph, cyc, last_stall;
         reg stop;
         begin
             make_job(k, mode);
             cfg_m = m; cfg_s = s;
             in_beat = 0; out_beat = 0; done_cnt = 0;
-            t_end = k * (k + 7) + 13;       // cycle of the last MAC, PE(7,7)
+            lph   = (k >= 7) ? k : ((k + 8) >> 1);
+            t_end = (k - 1) * lph + (k - 1) + 22;   // cycle of last MAC, PE(7,7)
             t = 0; cyc = 0; stop = 0; last_stall = 0;
             while (t <= t_end && !stop) begin
                 if (abort_at >= 0 && cyc == abort_at) stop = 1;
@@ -231,23 +235,16 @@ module tb_array_reset;
                     end else begin
                         en = 1'b1; set_edges(t, k); t = t + 1;
                     end
+                    out_ready = (stall_pct == 0) ? 1'b1 : (rnd(100) >= 40);
                     @(negedge clk); cyc = cyc + 1;
                 end
             end
             if (!stop) begin
-                // forced stall in the cycle(s) right before drain_start
-                en = 1'b0; junk_edges;
-                repeat (1 + rnd(3)) begin
-                    @(negedge clk); cyc = cyc + 1; stalls = stalls + 1;
-                end
                 idle_edges;
-                en = 1'b0; drain_start = 1'b1;
-                @(negedge clk); cyc = cyc + 1;
-                drain_start = 1'b0;
                 while (out_beat < 16 && !stop) begin
                     if (abort_at >= 0 && cyc >= abort_at) stop = 1;
                     else begin
-                        en = rnd(2);        // ignored while draining
+                        en = rnd(2);        // ignored after PE(7,7) finishes
                         out_ready = (stall_pct == 0) ? 1'b1 : (rnd(100) >= 40);
                         @(negedge clk); cyc = cyc + 1;
                         if (cyc > 20000) begin
@@ -276,7 +273,7 @@ module tb_array_reset;
 
     initial begin
         errors = 0; jobs = 0; aborted = 0; stalls = 0; seed = 32'h5eed;
-        rst_n = 1'b1; en = 1'b0; drain_start = 1'b0; out_ready = 1'b1;
+        rst_n = 1'b1; en = 1'b0; out_ready = 1'b1;
         cfg_m = 1; cfg_s = 0;
         idle_edges;
         do_reset;
@@ -314,8 +311,8 @@ module tb_array_reset;
         // reset during drain / rescale in flight, then the next job
         for (i = 0; i < 12; i = i + 1) begin
             k = 1 + rnd(8);
-            t_len = k * (k + 7) + 13;
-            run_job(k, 0, 1 + rnd(255), rnd(24), 0, t_len + 5 + rnd(16));
+            t_len = (k - 1) * ((k >= 7) ? k : ((k + 8) >> 1)) + (k - 1) + 14;
+            run_job(k, 0, 1 + rnd(255), rnd(24), 0, t_len + 2 + rnd(16));
             run_job(1 + rnd(8), 0, 1 + rnd(255), rnd(24), 20, -1);
         end
 

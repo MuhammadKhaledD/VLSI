@@ -172,22 +172,22 @@ module tb_abc_critical;
         end
       end
       // read and write of one bank address in the same cycle
-      if (dut.u_img_mem.pcsb0_0 === 1'b0 && dut.u_img_mem.loaded_r === 1'b0 &&
-          dut.u_img_mem.g0 === 1'b1 && dut.u_img_mem.pad0_0 === dut.u_img_mem.ra1_0)
+      if (dut.u_img_mem.csb0_wr0 === 1'b0 && dut.u_img_mem.g0 === 1'b1 &&
+          dut.u_img_mem.ad0_0 === dut.u_img_mem.ra1_0)
         err("img_mem bank0: write and read of one address");
-      if (dut.u_img_mem.pcsb0_1 === 1'b0 && dut.u_img_mem.loaded_r === 1'b0 &&
-          dut.u_img_mem.g1 === 1'b1 && dut.u_img_mem.pad0_1 === dut.u_img_mem.ra1_1)
+      if (dut.u_img_mem.csb0_wr1 === 1'b0 && dut.u_img_mem.g1 === 1'b1 &&
+          dut.u_img_mem.ad0_1 === dut.u_img_mem.ra1_1)
         err("img_mem bank1: write and read of one address");
-      if (dut.tile_start && !dut.img_loaded) early_tiles = early_tiles + 1;
+      if (dut.tile_ack && !dut.img_loaded) early_tiles = early_tiles + 1;
 
-      // ---- S6 hazards: output macro
-      if (dut.u_out_buf.wr_valid === 1'b1 && dut.u_out_buf.issue === 1'b1 &&
-          {dut.u_out_buf.wr_bank, dut.u_out_buf.ox, dut.u_out_buf.bh} ===
-          {dut.u_out_buf.rd_bank, dut.u_out_buf.rcol, dut.u_out_buf.ro[2]})
+      // ---- S6 hazards: shared_mem / out_buf output ring
+      if (dut.sm_ob_wr_req === 1'b1 && dut.sm_ob_rd_req === 1'b1 &&
+          dut.sm_ob_wr_addr === dut.sm_ob_rd_addr)
         err("out_buf: write and read of one address");
-      if (dut.u_out_buf.wr_valid === 1'b1 && dut.u_out_buf.rd_act === 1'b1) begin
+      if (dut.sm_ob_wr_req === 1'b1 && dut.u_out_buf.rd_act === 1'b1) begin
         ov_cnt = ov_cnt + 1;
-        if (dut.u_out_buf.wr_bank === dut.u_out_buf.rd_bank) err("out_buf: write into the streaming band");
+        if (dut.u_out_buf.slot_busy[dut.u_out_buf.wr_rslot] === 1'b1)
+          err("out_buf: write into a still-busy streaming slot");
       end
       if (dut.u_ctrl_job.st === 3'd5) bwait_cnt = bwait_cnt + 1;
     end

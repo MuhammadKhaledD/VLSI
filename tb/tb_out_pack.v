@@ -38,7 +38,7 @@ module tb_out_pack;
     wire        pack_done;
 
     out_pack dut (
-        .clk(clk), .rst_n(rst_n),
+        .clk(clk), .rst_n(rst_n), .srst_n(rst_n),
         .job_start(job_start), .cfg_o(cfg_o),
         .pix_data(pix_data), .pix_cnt(pix_cnt),
         .pix_valid(pix_valid), .pix_ready(pix_ready),

@@ -21,7 +21,7 @@ module tb_rescale_corners;
     wire [`LANES*`PIX_W-1:0]  pix_out;
 
     rescale dut (
-        .clk(clk), .rst_n(rst_n),
+        .clk(clk), .rst_n(rst_n), .srst_n(rst_n),
         .acc_in(acc_in), .cfg_m(cfg_m), .cfg_s(cfg_s),
         .in_valid(in_valid), .in_ready(in_ready),
         .pix_out(pix_out), .out_valid(out_valid), .out_ready(out_ready)

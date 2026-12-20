@@ -140,7 +140,7 @@ module tb_ctrl_sys;
             end
 
             // Coverage counters for S5 and S6
-            if (dut.tile_start && !dut.img_loaded)
+            if (dut.tile_ack && !dut.img_loaded)
                 s5_early_tiles = s5_early_tiles + 1;
             if (dut.u_out_buf.rd_act && dut.u_tile_feeder.busy)
                 s6_overlap_cycles = s6_overlap_cycles + 1;

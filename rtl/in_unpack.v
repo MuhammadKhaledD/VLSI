@@ -24,6 +24,7 @@
 module in_unpack (
     input  wire                 clk,
     input  wire                 rst_n,
+    input  wire                 srst_n,
     // job start (accept pulse) and configuration
     input  wire                 job_start,
     input  wire [`N_W-1:0]      cfg_n,
@@ -97,17 +98,23 @@ module in_unpack (
     always @(`ACCEL_RST_SENS) begin
         if (!rst_n) begin
             active <= 1'b0;
+        end else if (job_start) begin
+            active <= 1'b1;
+        end else if (xfer && last && in_img) begin
+            active <= 1'b0;             // image block finished: job input done
+        end
+    end
+
+    always @(posedge clk) begin
+        if (!srst_n) begin
             in_img <= 1'b0;
             wrem   <= 12'd0;
         end else if (job_start) begin
-            active <= 1'b1;
             in_img <= 1'b0;
             wrem   <= kw_m1;
         end else if (xfer) begin
             if (last) begin
-                if (in_img) begin
-                    active <= 1'b0;             // image block finished: job input done
-                end else begin
+                if (!in_img) begin
                     in_img <= 1'b1;             // kernel block finished: image next
                     wrem   <= iw_m1_q;
                 end

@@ -61,7 +61,7 @@ run tb_rescale   TB_RESCALE   tb/tb_rescale.v   rtl/rescale.v
 run tb_in_unpack TB_IN_UNPACK tb/tb_in_unpack.v rtl/in_unpack.v
 run tb_out_pack  TB_OUT_PACK  tb/tb_out_pack.v  rtl/out_pack.v
 run tb_sys_array TB_SYS_ARRAY tb/tb_sys_array.v rtl/pe.v rtl/sys_array.v
-run tb_mem       TB_MEM       tb/tb_mem.v rtl/in_unpack.v rtl/kern_mem.v rtl/img_mem.v $MODELS
+run tb_mem       TB_MEM       tb/tb_mem.v rtl/shared_mem.v rtl/in_unpack.v rtl/kern_mem.v rtl/img_mem.v $MODELS
 run tb_protocol  TB_PROTOCOL  -s tb_protocol tb/tb_protocol.v $RTL $MODELS
 
 # ---- control / output-overlap unit and system tests (tb/ctrl) ----

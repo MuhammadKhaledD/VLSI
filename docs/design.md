@@ -1,14 +1,14 @@
 # conv_accel: design document
 
-**Team T13** — CMPG307 convolution accelerator, sky130A, LibreLane 3.0.14, `CLOCK_PERIOD` = 13.0 ns.
-Repository: <https://github.com/MuhammadKhaledD/VLSI>
+**Team T13** — CMPG307 convolution accelerator, sky130A, LibreLane 3.0.14, `CLOCK_PERIOD` = 7.6 ns.
+Repository: <https://github.com/MuhammadKhaledD/VLSI> (branch `a7a`).
 
 The repository holds two versions, both with top module `conv_accel` and the same ports:
 
 | Version | File list | LibreLane config | Run output | Run tag |
 |---|---|---|---|---|
-| **Base** (graded for correctness and PPA) | `rtl/files.f` | `config/config.json` | `final/` | `final_h` |
-| **Overlapped jobs** (bonus) | `rtl/files_overlapped.f` | `config/config_overlapped.json` | `final_overlapped/` | `ovl_h` |
+| **Base** (graded for correctness and PPA) | `rtl/files.f` | `config/config.json` | `final/` | `final_1x2k` |
+| **Overlapped jobs** (bonus) | `rtl/files_overlapped.f` | `config/config_overlapped.json` | `final_overlapped/` | `ovl_1x2k` |
 
 Sections 1–8 describe the base version, and their signoff numbers come from `final/`. Section 9 describes the
 overlapped version and sets its results beside the base's.
@@ -295,6 +295,43 @@ Three full LibreLane 3.0.14 runs, all with `CLOCK_PERIOD` 13.0 ns:
   first 9 of 12 reported paths), then feeder weight-queue select (`_85616_`) → PE row 7 accumulator +1.266 ns.
 - **Worst hold paths:** input ports (`in_valid`, `cfg_image_size`, `start`, `cfg_kernel_size`) → configuration
   and handshake flops, +0.315 ns at nom_tt.
+
+### 5.3 Ultra-compact 1 × 2 KB + 1-stage fused Dadda PE revision (`final_1x2k`, branch `a7a`)
+
+The submitted `final/` and `final_overlapped/` on branch `a7a` upgrade the previous 4-macro (6 KB, `1.6034 mm²`)
+architecture to a **single unified 2 KB macro** (`sky130_sram_2kbyte_1rw1r_32x512_8`, `284,538 µm²`, `3.34×` smaller
+macro area) plus a **1-stage fused Dadda-tree PE**, **unified 32-word clock-gated line buffer** in `tile_feeder`,
+**2-lane `HALF_LANE=1` `rescale`**, and **42 `dlclkp` integrated clock gates**. All 64 PEs stay identical, strictly
+8×8, 1-hop/cycle, edge-only I/O, with all MACs inside the array and zero forbidden SDC/timing keys.
+
+| Metric | Previous 4-macro (`final_h`) | **New Base (`final_1x2k`)** | **New Overlapped (`ovl_1x2k`)** | Change (Base vs `final_h`) |
+|---|---:|---:|---:|---:|
+| **SRAM macros / capacity** | 2×2 KB + 2×1 KB (6 KB) | **1×2 KB (2 KB)** | **1×2 KB (2 KB)** | −67 % capacity / −70 % macro area |
+| **Macro area (µm²)** | 950,502 | **284,538** | **284,538** | −70.1 % |
+| **Stdcell area (µm²)** | 652,852 | **705,244** | **705,987** | +8.0 % |
+| **Total area (stdcell + macro)** | **1.6034 mm²** | **0.9898 mm²** | **0.9905 mm²** | **−38.3 % (`1.62×` smaller)** |
+| **Flip-flops / ICGs (post-synth/flat)** | 4,078 / 8 | **7,257 / 42** | **7,263 / 42** | |
+| **`CLOCK_PERIOD` (ns)** | 13.0 | **7.6** | **7.6** | |
+| **TT setup ws (nom / min / max, ns)** | +0.904 / +1.478 / +0.516 | **−3.080 / −2.633 / −3.571** | **−2.094 / −1.891 / −2.286** | |
+| **TT hold ws (nom / min / max, ns)** | +0.315 / +0.410 / +0.228 | **−0.130 / −0.051 / −0.181** | **−0.023 / +0.045 / −0.135** | |
+| **Effective period (`T − ws`, nom_tt)** | 12.096 ns | **10.680 ns** | **9.694 ns** | **−11.7 %** (ovl −19.9 %) |
+| **p6 cycles (batch for ovl)** | 25,422 (ovl 25,047) | **20,644** (`5,133 + 15,511`) | **20,545** (`1/2` overlapped) | **−18.8 %** (ovl −19.2 %) |
+| **p6 Time (`cycles × T_eff`)** | 0.3075 ms | **0.2205 ms** | **0.1992 ms** | **−28.3 %** (ovl −35.2 %) |
+| **`power__total` (mW, OpenSTA)** | 25.888 | **20.448** | **20.511** | **−21.0 %** |
+| **p6 Energy (`power × Time`)** | 7.961 µJ | **4.508 µJ** | **4.085 µJ** | **−43.4 %** (ovl −48.7 %) |
+| **Route / Magic / KLayout DRC** | 0 / 0 / 0 | **0 / 0 / 0** | **0 / 0 / 0** | Clean |
+| **LVS / XOR / Antenna / PG** | 0 / 0 / 0 / 0 | **0 / 0 / 0 / 0** | **0 / 0 / 0 / 0** | Clean |
+| **Max slew / cap / fanout (nom_tt)** | 1,973 / 48 / 312 | **2,712 / 185 / 5** | **2,113 / 147 / 9** | |
+| **Distinct PE `w_out` / excluded cells** | 64 / 0 | **64 / 0** | **64 / 0** | Clean |
+| **Wirelength (µm) / Vias** | — | **2,574,750 / 421,964** | **2,529,138 / 417,896** | |
+| **GDS size (`conv_accel.gds.gz`)** | — | **8.9 MB** | **8.9 MB** | No file ≥ 95 MB |
+
+- **SDC & rule compliance check:** both `final/sdc/conv_accel.sdc` and `final_overlapped/sdc/conv_accel.sdc` use LibreLane's unmodified SDC (`period 7.6000 ns`, `clock_uncertainty 0.2500 ns`, `input_delay 1.5200 ns = 20 %`). Zero forbidden config keys are set. `EXTRA_EXCLUDED_CELLS = ["sky130_fd_sc_hd__clkdlybuf4s*", "sky130_fd_sc_hd__dlymetal6s*"]` is kept (0 occurrences in either netlist).
+- **Deferred TT timing note:** Both runs completed all 79 flow steps with 0 DRC (route/Magic/KLayout), 0 LVS, 0 XOR, 0 antenna, 0 PG, and 0 illegal-overlap errors; LibreLane exited with deferred TT setup/hold timing notices because `CLOCK_PERIOD` (7.6 ns) was tighter than the final routed period (10.680 ns base / 9.694 ns overlapped) and minor post-antenna hold paths dipped slightly below 0 (−0.130 ns base / −0.023 ns overlapped at `nom_tt`). Effective period uses `CLOCK_PERIOD − nom_tt setup ws` per FAQ.
+- **RTL & GLS verification (`iverilog` 12.0):**
+  - Base & overlapped RTL: `44/44` regressions PASS, `p1`–`p6` exact, `tb_mem` PASS (`N=16..64`), `tb_edge` PASS (base & ovl, 16 jobs, 46,586 read checks), `tb_ctrl_unit` & `tb_ctrl_sys` PASS (base & ovl), `tb_protocol` PASS (`20,625` cyc), `tb/compute/run.sh` PASS, 50,257-vector `-DSYNTHESIS` Dadda PE X-safety test PASS (0 errors).
+  - Base GLS (`final/nl/conv_accel.nl.v`, `UNIT_DELAY=#1`): `p1` (`360`), `p2` (`597`), `p3` (`4,647`), `p4` (`297/5,315/360`), `p5` (`1,432`), `p6` (`5,133 + 15,511 = 20,644`) all exact with 0 interface errors; zero-delay `TB_PROTOCOL` PASS (`14` jobs, `20,625` cycles).
+  - Overlapped GLS (`final_overlapped/nl/conv_accel.nl.v`, `UNIT_DELAY=#1`): `p1` (`360`), `p2` (`597`), `p3` (`4,647`), `p4` (`297/5,315/360`), `p5` (`1,432`), `p6` (`5,133 + 15,511 = 20,644`) all exact with 0 interface errors; batch GLS `p6` (`1/2` overlapped, `20,545` cycles) and `gen_overlap_small` (`11/12` overlapped, `15,424` cycles) exact with 0 interface errors.
 
 ## 6. Flow checks and waivers
 

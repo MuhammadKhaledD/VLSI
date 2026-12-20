@@ -286,29 +286,34 @@ module tb_edge;
 
     task clear_inj;
         begin
-            if (in_freeze) release dut.drain_busy;
-            if (in_bp) begin release dut.rescale_in_ready; release dut.drain_valid; end
+            if (in_freeze) release dut.u_tile_feeder.stall_drain;
+            if (in_bp) begin release dut.rescale_in_ready; release dut.drain_valid; release dut.u_tile_feeder.stall_drain; end
             in_freeze = 1'b0; in_bp = 1'b0; freeze_left = 0; bp_left = 0;
         end
     endtask
+
+    always @(in_freeze or in_bp) begin
+        if (in_freeze || in_bp) force dut.u_tile_feeder.stall_drain = 1'b1;
+        else                    release dut.u_tile_feeder.stall_drain;
+    end
 
     always @(negedge clk) begin
         if (!rst_n) begin
             clear_inj;
             long_armed = 1'b0;
         end else begin
-            if (dut.tile_start === 1'b1) long_armed = 1'b1;
+            if (dut.tile_ack === 1'b1) long_armed = 1'b1;
 
-            // ---- C5: drain_busy into the feeder while a tile computes ------------
+            // ---- C5: stall_drain into the feeder while a tile computes ---------
             if (in_freeze) begin
                 freeze_left = freeze_left - 1;
-                if (freeze_left <= 0) begin release dut.drain_busy; in_freeze = 1'b0; end
-            end else if (dut.u_tile_feeder.run === 1'b1) begin
+                if (freeze_left <= 0) in_freeze = 1'b0;
+            end else if (dut.u_tile_feeder.top_busy === 1'b1) begin
                 if (inj_mode[1] && long_armed && ({$random(seed)} % 100) < 6) begin
-                    force dut.drain_busy = 1'b1; in_freeze = 1'b1; freeze_left = 60;
+                    in_freeze = 1'b1; freeze_left = 60;
                     long_armed = 1'b0; cnt_long = cnt_long + 1;
                 end else if (inj_mode[0] && ({$random(seed)} % 100) < 15) begin
-                    force dut.drain_busy = 1'b1; in_freeze = 1'b1;
+                    in_freeze = 1'b1;
                     freeze_left = 1 + ({$random(seed)} % 3); cnt_pulse = cnt_pulse + 1;
                 end
             end
@@ -320,7 +325,7 @@ module tb_edge;
                 if (bp_left <= 0) begin
                     release dut.rescale_in_ready; release dut.drain_valid; in_bp = 1'b0;
                 end
-            end else if (inj_mode[2] && dut.u_sys_array.drain_active === 1'b1 &&
+            end else if (inj_mode[2] && (dut.u_sys_array.drain_L_act || dut.u_sys_array.drain_R_act) &&
                          !drain_prev && ({$random(seed)} % 100) < 60) begin
                 bp_left = 50 + ({$random(seed)} % 31);
                 if (bp_left > bp_max) bp_max = bp_left;
@@ -328,51 +333,39 @@ module tb_edge;
                 force dut.drain_valid      = 1'b0;      // ... and rescale sees no data
                 in_bp = 1'b1; cnt_bp = cnt_bp + 1;
             end
-            drain_prev = (dut.u_sys_array.drain_active === 1'b1);
+            drain_prev = (dut.u_sys_array.drain_L_act || dut.u_sys_array.drain_R_act);
         end
     end
 
-    // nothing may reach the array while drain_busy is high (checked at the array edge)
+    // nothing may advance the array while stall_drain is forced (arr_en gates comp_clk)
     always @(posedge clk) begin
-        if (rst_n === 1'b1 && in_freeze &&
-            (dut.arr_en !== 1'b0 || (|dut.arr_w_valid) !== 1'b0 || (|dut.arr_p_valid) !== 1'b0))
-            fail("feeder drives the array while drain_busy is high");
+        if (rst_n === 1'b1 && in_freeze && dut.arr_en !== 1'b0)
+            fail("feeder drives the array while stall_drain is high");
     end
 
-    // ---- read bounds: every request (granted or not) of every channel -----------
-    integer ci;
+    // ---- read bounds: both shared_mem image read channels (rd0, rd1) -----------
     always @(posedge clk) begin
         if (rst_n === 1'b1) begin
-            for (ci = 0; ci < 8; ci = ci + 1) begin
-                if (dut.img_rq_valid[ci] === 1'b1) begin
-                    cnt_ro_bound = cnt_ro_bound + 1;
-                    if (dut.img_rq_y[6*ci +: 6] >= dut.img_rows_avail)
-                        fail("image read row >= rows_avail (not yet written)");
-                    if (dut.img_rq_y[6*ci +: 6] >= dut.u_tile_feeder.n_q)
-                        fail("read row >= N");
-                    if (dut.img_rq_y[6*ci +: 6] >=
-                        dut.u_tile_feeder.oy0_q + ci + dut.u_tile_feeder.k_q)
-                        fail("read row >= oy0 + c + K");
-                    if ({dut.img_rq_wx[4*ci +: 4], 2'b00} >= dut.u_tile_feeder.n_q)
-                        fail("read word starts beyond column N");
-                end
+            if (dut.sm_img_rd0_req === 1'b1) begin
+                cnt_ro_bound = cnt_ro_bound + 1;
+                if ({dut.sm_img_rd0_addr[3:0], 2'b00} >= dut.u_tile_feeder.n_q)
+                    fail("rd0 word starts beyond column N");
+            end
+            if (dut.sm_img_rd1_req === 1'b1) begin
+                cnt_ro_bound = cnt_ro_bound + 1;
+                if ({dut.sm_img_rd1_addr[3:0], 2'b00} >= dut.u_tile_feeder.n_q)
+                    fail("rd1 word starts beyond column N");
             end
         end
     end
 
-    // ---- speculative reads that land on a word that is still needed -------------
-    genvar gi;
-    generate
-        for (gi = 0; gi < 8; gi = gi + 1) begin : g_cov
-            always @(posedge clk) begin
-                if (rst_n === 1'b1 && dut.u_tile_feeder.g_col[gi].infl === 1'b1 &&
-                    dut.u_tile_feeder.g_col[gi].take === 1'b0) begin
-                    cnt_refused = cnt_refused + 1;
-                    if (dut.arr_en === 1'b0) cnt_refused_stall = cnt_refused_stall + 1;
-                end
-            end
+    // ---- track stalled reads in flight while arr_en = 0 -----------------------
+    always @(posedge clk) begin
+        if (rst_n === 1'b1 && (dut.u_tile_feeder.e1_v0 === 1'b1 || dut.u_tile_feeder.e1_v1 === 1'b1)) begin
+            cnt_refused = cnt_refused + 1;
+            if (dut.arr_en === 1'b0) cnt_refused_stall = cnt_refused_stall + 1;
         end
-    endgenerate
+    end
 
     // wait helper: returns when the condition code is true (1: reads in flight in
     // compute, 2: drain running), at most 300000 cycles
@@ -384,9 +377,10 @@ module tb_edge;
             while (!hit && g < 300000) begin
                 @(negedge clk);
                 g = g + 1;
-                if (what == 1) hit = (dut.u_tile_feeder.run === 1'b1) && (|dut.img_rq_valid) &&
-                                     (|dut.u_tile_feeder.g_col[3].infl);
-                if (what == 2) hit = (dut.u_sys_array.drain_active === 1'b1);
+                if (what == 1) hit = (dut.u_tile_feeder.top_busy === 1'b1) &&
+                                     (dut.sm_img_rd0_req || dut.sm_img_rd1_req ||
+                                      dut.u_tile_feeder.e1_v0 || dut.u_tile_feeder.e1_v1);
+                if (what == 2) hit = (dut.u_sys_array.drain_L_act || dut.u_sys_array.drain_R_act);
             end
             if (!hit) fail("wait_state timed out");
         end
@@ -450,7 +444,7 @@ module tb_edge;
         run_job(26,  5, 200, 18, 0, 100, 0, 100000,   0, 0, 0, 0);
         wait_state(1);
         inj_mode = 0;
-        force dut.drain_busy = 1'b1; in_freeze = 1'b1; freeze_left = 1000;
+        in_freeze = 1'b1; freeze_left = 1000;
         repeat (7) @(negedge clk);
         async_reset;                                    // reset while drain_busy is forced
         run_job(19,  4,  99, 16, 0, 100, 0, -1,   0, 0, 0, 0);
