@@ -67,9 +67,11 @@ module img_mem (
     input  wire [8*4-1:0]       rq_wx,           // word index in row, 4 b per channel
     input  wire [7:0]           rq_urgent,       // demand read: wins the bank over speculative ones
     input  wire [7:0]           rsp_take,        // capture enable of the channel's capture register
+    input  wire [7:0]           rsp_take2,       // capture enable of the second (shadow lane) register
     output wire [7:0]           rq_ready,
     output wire [7:0]           rsp_valid,
     output wire [8*`WORD_W-1:0] rsp_data,
+    output wire [8*`WORD_W-1:0] rsp_data2,
     // status and S2 hooks
     output wire [`N_W-1:0]      rows_avail,
     input  wire                 row_release,     // ignored in S1
@@ -344,29 +346,63 @@ module img_mem (
     wire [31:0] dout0_0;
     wire [31:0] dout0_1;
 
+    // SRAM port clock gates.  The macro's .lib charges internal energy on every edge of a
+    // port's clock pin, selected or not, so each port's clock runs only in cycles in which
+    // the port is accessed (enable = !csb).  The address/data timing is unchanged: the
+    // gated edge is the clk edge of the access cycle.
+    wire gclk0_0, gclk1_0, gclk0_1, gclk1_1;   // port 0 / port 1 of bank 0 / bank 1
+`ifdef SYNTHESIS
+    (* keep *) sky130_fd_sc_hd__dlclkp_1 u_cg0_0 (.CLK(clk), .GATE(~pcsb0_0), .GCLK(gclk0_0));
+`else
+    reg u_cg0_0_lat;                      // latch-based gate: enable captured while clk is low
+    always @* if (!clk) u_cg0_0_lat = ~pcsb0_0;
+    assign gclk0_0 = clk & u_cg0_0_lat;
+`endif
+`ifdef SYNTHESIS
+    (* keep *) sky130_fd_sc_hd__dlclkp_1 u_cg1_0 (.CLK(clk), .GATE(g0), .GCLK(gclk1_0));
+`else
+    reg u_cg1_0_lat;                      // latch-based gate: enable captured while clk is low
+    always @* if (!clk) u_cg1_0_lat = g0;
+    assign gclk1_0 = clk & u_cg1_0_lat;
+`endif
+`ifdef SYNTHESIS
+    (* keep *) sky130_fd_sc_hd__dlclkp_1 u_cg0_1 (.CLK(clk), .GATE(~pcsb0_1), .GCLK(gclk0_1));
+`else
+    reg u_cg0_1_lat;                      // latch-based gate: enable captured while clk is low
+    always @* if (!clk) u_cg0_1_lat = ~pcsb0_1;
+    assign gclk0_1 = clk & u_cg0_1_lat;
+`endif
+`ifdef SYNTHESIS
+    (* keep *) sky130_fd_sc_hd__dlclkp_1 u_cg1_1 (.CLK(clk), .GATE(g1), .GCLK(gclk1_1));
+`else
+    reg u_cg1_1_lat;                      // latch-based gate: enable captured while clk is low
+    always @* if (!clk) u_cg1_1_lat = g1;
+    assign gclk1_1 = clk & u_cg1_1_lat;
+`endif
+
     sky130_sram_2kbyte_1rw1r_32x512_8 u_bank0 (
-        .clk0   (clk),
+        .clk0   (gclk0_0),
         .csb0   (pcsb0_0),
         .web0   (loaded_r),
         .wmask0 (wm0_0),
         .addr0  (pad0_0),
         .din0   (di0_0),
         .dout0  (dout0_0),
-        .clk1   (clk),
+        .clk1   (gclk1_0),
         .csb1   (~g0),
         .addr1  (ra1_0),
         .dout1  (dout1_0)
     );
 
     sky130_sram_2kbyte_1rw1r_32x512_8 u_bank1 (
-        .clk0   (clk),
+        .clk0   (gclk0_1),
         .csb0   (pcsb0_1),
         .web0   (loaded_r),
         .wmask0 (wm0_1),
         .addr0  (pad0_1),
         .din0   (di0_1),
         .dout0  (dout0_1),
-        .clk1   (clk),
+        .clk1   (gclk1_1),
         .csb1   (~g1),
         .addr1  (ra1_1),
         .dout1  (dout1_1)
@@ -422,6 +458,7 @@ module img_mem (
             wire        sel2 = hq_v0 && (hq_c0 == i);
             wire        sel3 = hq_v1 && (hq_c1 == i);
             reg  [31:0] cap_r;
+            reg  [31:0] cap2_r;          // second capture register: the feeder's shadow lane
             reg         rv_r;
 
             assign rq_ready[i] = f_b0[i] | f_b1[i] | (loaded_r & (s_b0[i] | s_b1[i]));
@@ -433,12 +470,18 @@ module img_mem (
                     cap_r <= ({32{sel0}} & dout1_0) | ({32{sel1}} & dout1_1) |
                              ({32{sel2}} & dout0_0) | ({32{sel3}} & dout0_1);
             end
+            always @(posedge clk) begin
+                if ((sel0 | sel1 | sel2 | sel3) & rsp_take2[i])
+                    cap2_r <= ({32{sel0}} & dout1_0) | ({32{sel1}} & dout1_1) |
+                              ({32{sel2}} & dout0_0) | ({32{sel3}} & dout0_1);
+            end
             always @(`ACCEL_RST_SENS) begin
                 if (!rst_n) rv_r <= 1'b0;
                 else        rv_r <= (sel0 | sel1 | sel2 | sel3) & rsp_take[i];
             end
 
             assign rsp_data[32*i +: 32] = cap_r;
+            assign rsp_data2[32*i +: 32] = cap2_r;
             assign rsp_valid[i]         = rv_r;
         end
     endgenerate

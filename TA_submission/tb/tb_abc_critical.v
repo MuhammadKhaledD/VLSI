@@ -182,8 +182,8 @@ module tb_abc_critical;
 
       // ---- S6 hazards: output macro
       if (dut.u_out_buf.wr_valid === 1'b1 && dut.u_out_buf.issue === 1'b1 &&
-          {dut.u_out_buf.wr_bank, dut.u_out_buf.ox, dut.u_out_buf.bh} ===
-          {dut.u_out_buf.rd_bank, dut.u_out_buf.rcol, dut.u_out_buf.ro[2]})
+          {dut.u_out_buf.wr_bank, ~dut.u_out_buf.bc[3:1], dut.u_out_buf.tx_q, dut.u_out_buf.bc[0]} ===
+          {dut.u_out_buf.rd_bank, dut.u_out_buf.ro, dut.u_out_buf.rcw})
         err("out_buf: write and read of one address");
       if (dut.u_out_buf.wr_valid === 1'b1 && dut.u_out_buf.rd_act === 1'b1) begin
         ov_cnt = ov_cnt + 1;

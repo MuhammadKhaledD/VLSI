@@ -133,9 +133,11 @@ module conv_accel (
     wire [31:0]  img_rq_wx;
     wire [7:0]   img_rq_urgent;
     wire [7:0]   img_rsp_take;
+    wire [7:0]   img_rsp_take2;
     wire [7:0]   img_rq_ready;
     wire [7:0]   img_rsp_valid;
     wire [255:0] img_rsp_data;
+    wire [255:0] img_rsp_data2;
     wire [6:0]   img_rows_avail;
     wire         img_loaded;
     wire         img_load_done;
@@ -144,15 +146,18 @@ module conv_accel (
     wire [63:0] arr_w_in;
     wire [7:0]  arr_w_valid;
     wire [7:0]  arr_w_clr;
+    wire [7:0]  arr_w_sw;
+    wire [63:0] arr_s_in;
+    wire [7:0]  arr_s_en;
     wire [63:0] arr_p_in;
     wire [7:0]  arr_p_valid;
     wire        drain_start;
+    wire        arr_run;
     wire        feeder_busy;
 
     wire [95:0] drain_acc;
     wire        drain_valid;
     wire        drain_done;
-    wire        drain_busy;
     wire        rescale_in_ready;
 
     wire [31:0] rescaled_pix;
@@ -168,6 +173,7 @@ module conv_accel (
     wire        tile_start;
     wire [5:0]  tile_oy0;
     wire [5:0]  tile_ox0;
+    wire [1:0]  tile_pk;
     wire        band_start;
     wire [3:0]  band_rows;
 
@@ -227,9 +233,11 @@ module conv_accel (
         .rq_wx       (img_rq_wx),
         .rq_urgent   (img_rq_urgent),
         .rsp_take    (img_rsp_take),
+        .rsp_take2   (img_rsp_take2),
         .rq_ready    (img_rq_ready),
         .rsp_valid   (img_rsp_valid),
         .rsp_data    (img_rsp_data),
+        .rsp_data2   (img_rsp_data2),
         .rows_avail  (img_rows_avail),
         .row_release (1'b0),
         .loaded      (img_loaded),
@@ -242,6 +250,7 @@ module conv_accel (
         .tile_start  (tile_start),
         .tile_oy0    (tile_oy0),
         .tile_ox0    (tile_ox0),
+        .tile_pk     (tile_pk),
         .cfg_n       (cfg_n_r),
         .cfg_k       (cfg_k_r),
         .rd_req      (kern_rd_req),
@@ -252,16 +261,21 @@ module conv_accel (
         .rq_wx       (img_rq_wx),
         .rq_urgent   (img_rq_urgent),
         .rsp_take    (img_rsp_take),
+        .rsp_take2   (img_rsp_take2),
         .rq_ready    (img_rq_ready),
         .rsp_data    (img_rsp_data),
-        .drain_busy  (drain_busy),
+        .rsp_data2   (img_rsp_data2),
         .arr_en      (arr_en),
         .arr_w_in    (arr_w_in),
         .arr_w_valid (arr_w_valid),
         .arr_w_clr   (arr_w_clr),
+        .arr_w_sw    (arr_w_sw),
+        .arr_s_in    (arr_s_in),
+        .arr_s_en    (arr_s_en),
         .arr_p_in    (arr_p_in),
         .arr_p_valid (arr_p_valid),
         .drain_start (drain_start),
+        .arr_run     (arr_run),
         .busy        (feeder_busy)
     );
 
@@ -269,17 +283,20 @@ module conv_accel (
         .clk         (clk),
         .rst_n       (rst_n),
         .en          (arr_en),
+        .run         (arr_run),
         .w_in        (arr_w_in),
         .w_valid     (arr_w_valid),
         .w_clr       (arr_w_clr),
+        .w_sw        (arr_w_sw),
+        .s_in        (arr_s_in),
+        .s_en        (arr_s_en),
         .p_in        (arr_p_in),
         .p_valid     (arr_p_valid),
         .drain_start (drain_start),
         .drain_ready (rescale_in_ready),
         .drain_acc   (drain_acc),
         .drain_valid (drain_valid),
-        .drain_done  (drain_done),
-        .drain_busy  (drain_busy)
+        .drain_done  (drain_done)
     );
 
     rescale u_rescale (
@@ -298,8 +315,9 @@ module conv_accel (
     out_buf u_out_buf (
         .clk        (clk),
         .rst_n      (rst_n),
-        .tile_start (tile_start),
+        .drain_start(drain_start),
         .tile_ox0   (tile_ox0),
+        .tile_pk    (tile_pk),
         .wr_data    (rescaled_pix),
         .wr_valid   (rescaled_valid),
         .wr_done    (obuf_wr_done),
@@ -337,6 +355,7 @@ module conv_accel (
         .job_o       (cfg_o_r),
         .kern_loaded (kern_loaded),
         .rows_avail  (img_rows_avail),
+        .drain_start (drain_start),
         .wr_done     (obuf_wr_done),
         .band_done   (obuf_band_done),
         .pack_done   (opack_done),
@@ -345,6 +364,7 @@ module conv_accel (
         .tile_start  (tile_start),
         .tile_oy0    (tile_oy0),
         .tile_ox0    (tile_ox0),
+        .tile_pk     (tile_pk),
         .band_start  (band_start),
         .band_rows   (band_rows)
     );

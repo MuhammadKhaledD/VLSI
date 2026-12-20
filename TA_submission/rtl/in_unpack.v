@@ -59,6 +59,7 @@ module in_unpack (
     reg        active;      // a job is being streamed in
     reg        in_img;      // 0: kernel block, 1: image block
     reg [11:0] wrem;        // words remaining in the current block, minus 1
+    reg        last_q;      // wrem == 0, kept as a register (write-path timing)
     // per-job configuration (no reset needed: only used while active)
     reg [11:0] iw_m1_q;
     reg        k_odd_q;
@@ -79,7 +80,12 @@ module in_unpack (
     assign img_wr_valid  = active & in_valid &  in_img;
 
     wire xfer = in_valid & in_ready;
-    wire last = (wrem == 12'd0);
+    wire last = last_q;
+`ifndef SYNTHESIS
+    always @(posedge clk)
+        if (rst_n && (last_q !== (wrem == 12'd0)))
+            $display("ERROR t=%0t: in_unpack last_q=%b, wrem=%0d", $time, last_q, wrem);
+`endif
     wire pad  = last & (in_img ? n_odd_q : k_odd_q);   // last word has 1 valid byte
 
     wire [3:0]          be_w   = pad ? 4'b0001 : 4'b1111;
@@ -99,10 +105,12 @@ module in_unpack (
             active <= 1'b0;
             in_img <= 1'b0;
             wrem   <= 12'd0;
+            last_q <= 1'b1;
         end else if (job_start) begin
             active <= 1'b1;
             in_img <= 1'b0;
             wrem   <= kw_m1;
+            last_q <= (kw_m1 == 12'd0);
         end else if (xfer) begin
             if (last) begin
                 if (in_img) begin
@@ -110,9 +118,11 @@ module in_unpack (
                 end else begin
                     in_img <= 1'b1;             // kernel block finished: image next
                     wrem   <= iw_m1_q;
+                    last_q <= (iw_m1_q == 12'd0);
                 end
             end else begin
-                wrem <= wrem - 12'd1;
+                wrem   <= wrem - 12'd1;
+                last_q <= (wrem == 12'd1);
             end
         end
     end

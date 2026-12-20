@@ -86,8 +86,8 @@ module tb_mem;
         .wr_data(iw_data), .wr_be(iw_be), .wr_last(iw_last),
         .wr_valid(iw_valid), .wr_ready(iw_ready),
         .rq_valid(rq_valid), .rq_y(rq_y), .rq_wx(rq_wx),
-        .rq_urgent(8'h00), .rsp_take(8'hFF), .rq_ready(rq_ready),
-        .rsp_valid(rsp_valid), .rsp_data(rsp_data),
+        .rq_urgent(8'h00), .rsp_take(8'hFF), .rsp_take2(8'h00), .rq_ready(rq_ready),
+        .rsp_valid(rsp_valid), .rsp_data(rsp_data), .rsp_data2(),
         .rows_avail(rows_avail), .row_release(row_release),
         .loaded(i_loaded), .load_done(load_done)
     );

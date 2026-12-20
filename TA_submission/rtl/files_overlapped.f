@@ -7,6 +7,6 @@ rtl/sys_array.v
 rtl/kern_mem.v
 rtl/img_mem.v
 rtl/tile_feeder.v
-rtl/out_buf_overlapped.v
+rtl/out_buf.v
 rtl/ctrl_job_overlapped.v
 rtl/conv_accel_overlapped.v

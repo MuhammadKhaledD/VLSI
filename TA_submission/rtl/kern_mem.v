@@ -59,8 +59,21 @@ module kern_mem (
     wire [7:0]         p0_addr = wr_en ? waddr : {2'b00, rd_idx[7:2]};
     wire [`WORD_W-1:0] dout0;
 
+    // SRAM port clock gates.  The macro's .lib charges internal energy on every edge of a
+    // port's clock pin, selected or not, so each port's clock runs only in cycles in which
+    // the port is accessed (enable = !csb).  The address/data timing is unchanged: the
+    // gated edge is the clk edge of the access cycle.
+    wire gclk0;
+`ifdef SYNTHESIS
+    (* keep *) sky130_fd_sc_hd__dlclkp_1 u_cg0 (.CLK(clk), .GATE(wr_en | rd_req), .GCLK(gclk0));
+`else
+    reg u_cg0_lat;                      // latch-based gate: enable captured while clk is low
+    always @* if (!clk) u_cg0_lat = wr_en | rd_req;
+    assign gclk0 = clk & u_cg0_lat;
+`endif
+
     sky130_sram_1kbyte_1rw1r_32x256_8 u_sram (
-        .clk0   (clk),
+        .clk0   (gclk0),
         .csb0   (~(wr_en | rd_req)),
         .web0   (~wr_en),
         .wmask0 (wr_be),

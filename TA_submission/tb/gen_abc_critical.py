@@ -68,7 +68,12 @@ def main():
 
     # A + C: asynchronous reset in the middle of a job, next job launched at once
     #   (start is held high through reset and release)
-    for at, tag in ((120, "load"), (300, "compute"), (550, "compute2"), (720, "stream")):
+    # Job 0 (N=24, K=3) without a reset: input done at +148 cycles, band_start at
+    # +226 / +372 / +516, done at +556.  The reset points hit: the image load (and band 0
+    # computing), band 1 computing while band 0 streams, band 2 computing, and the last
+    # band streaming after compute.  tb_abc_critical fails a scenario whose reset finds
+    # the job already finished.
+    for at, tag in ((120, "load"), (300, "compute"), (440, "compute2"), (535, "stream")):
         write(f"rst_{tag}", [job(rng, 24, 3), job(rng, 20, 5), job(rng, 17, 2)],
               rst_job=0, rst_at=at, out_mode=0)
     write("rst_blocked_out", [job(rng, 24, 2), job(rng, 21, 3)], rst_job=0, rst_at=1100,
