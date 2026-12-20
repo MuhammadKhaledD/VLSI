@@ -133,12 +133,18 @@ module tb_ctrl_unit;
     //   beat b: i = b/2, h = b%2, lane l -> (oy0 + 4*h + l, ox0 + 7 - i)
     integer beat_idx, delay_cnt;
     reg     tile_pend;
+    reg     obuf_busy_r;
+    reg     drain_active_r;
     reg [5:0] lat_oy0, lat_ox0;
+
+    wire obuf_free = ~obuf_busy_r | ob_band_done;
 
     always @(posedge clk) begin
         cyc = cyc + 1;
         if (!rst_n) begin
-            tile_pend <= 1'b0;
+            tile_pend      <= 1'b0;
+            obuf_busy_r    <= 1'b0;
+            drain_active_r <= 1'b0;
             beat_idx  <= 0;
             delay_cnt <= 0;
             ob_wr_valid <= 1'b0;
@@ -146,6 +152,9 @@ module tb_ctrl_unit;
             held        <= 1'b0;
             done_seen   <= 1'b0;
         end else begin
+            if (band_start)         obuf_busy_r <= 1'b1;
+            else if (ob_band_done)  obuf_busy_r <= 1'b0;
+
             // S5 invariant: tile_start must never fire before all needed rows are available
             if (tile_start) begin
                 begin : chk_s5
@@ -162,12 +171,22 @@ module tb_ctrl_unit;
                 beat_idx  <= 0;
             end
 
-            // Drive 16 beats after tile_delay
+            // Drive 16 beats after tile_delay.
+            // For the single-band latch SCM out_buf (non-OVERLAPPED), mirror
+            // conv_accel.v's obuf_busy_r/drain_pend_r guard: hold the start of
+            // a drain until out_buf finishes streaming the previous band.
             ob_wr_valid <= 1'b0;
             if (tile_pend) begin
                 if (delay_cnt > 0) begin
                     delay_cnt <= delay_cnt - 1;
-                end else begin
+                end else if (drain_active_r
+`ifdef OVERLAPPED
+                             || 1'b1
+`else
+                             || (obuf_free && !band_start)
+`endif
+                ) begin
+                    drain_active_r <= 1'b1;
                     begin : mk_beat
                         integer bi, bh, l, ry, rx;
                         reg [31:0] wd;
@@ -184,8 +203,12 @@ module tb_ctrl_unit;
                         end
                         ob_wr_valid <= 1'b1;
                         ob_wr_data  <= wd;
-                        if (beat_idx == 15) tile_pend <= 1'b0;
-                        else                beat_idx  <= beat_idx + 1;
+                        if (beat_idx == 15) begin
+                            tile_pend      <= 1'b0;
+                            drain_active_r <= 1'b0;
+                        end else begin
+                            beat_idx <= beat_idx + 1;
+                        end
                     end
                 end
             end

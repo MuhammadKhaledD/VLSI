@@ -103,7 +103,8 @@ module conv_accel (
     wire [7:0]  arr_w_clr;
     wire [63:0] arr_p_in;
     wire [7:0]  arr_p_valid;
-    wire        drain_start;
+    wire        feeder_drain_start;
+    wire        sys_drain_start;
     wire        feeder_busy;
 
     wire [95:0] drain_acc;
@@ -128,6 +129,25 @@ module conv_accel (
     wire [5:0]  tile_ox0;
     wire        band_start;
     wire [3:0]  band_rows;
+
+    // Overlap band output with next band's first tile compute:
+    // hold drain_start until out_buf finishes reading the previous band.
+    reg         obuf_busy_r;
+    reg         drain_pend_r;
+    wire        obuf_free = ~obuf_busy_r | obuf_band_done;
+    assign      sys_drain_start = (feeder_drain_start | drain_pend_r) & obuf_free;
+    always @(`ACCEL_RST_SENS) begin
+        if (!rst_n) begin
+            obuf_busy_r  <= 1'b0;
+            drain_pend_r <= 1'b0;
+        end else begin
+            if (band_start)          obuf_busy_r <= 1'b1;
+            else if (obuf_band_done) obuf_busy_r <= 1'b0;
+
+            if (sys_drain_start)         drain_pend_r <= 1'b0;
+            else if (feeder_drain_start) drain_pend_r <= 1'b1;
+        end
+    end
 
     // -------------------------------------------------------------------------
     // Sub-module instantiations
@@ -212,14 +232,14 @@ module conv_accel (
         .rsp_take    (img_rsp_take),
         .rq_ready    (img_rq_ready),
         .rsp_data    (img_rsp_data),
-        .drain_busy  (drain_busy),
+        .drain_busy  (drain_busy | drain_pend_r),
         .arr_en      (arr_en),
         .arr_w_in    (arr_w_in),
         .arr_w_valid (arr_w_valid),
         .arr_w_clr   (arr_w_clr),
         .arr_p_in    (arr_p_in),
         .arr_p_valid (arr_p_valid),
-        .drain_start (drain_start),
+        .drain_start (feeder_drain_start),
         .busy        (feeder_busy)
     );
 
@@ -232,7 +252,7 @@ module conv_accel (
         .w_clr       (arr_w_clr),
         .p_in        (arr_p_in),
         .p_valid     (arr_p_valid),
-        .drain_start (drain_start),
+        .drain_start (sys_drain_start),
         .drain_ready (rescale_in_ready),
         .drain_acc   (drain_acc),
         .drain_valid (drain_valid),

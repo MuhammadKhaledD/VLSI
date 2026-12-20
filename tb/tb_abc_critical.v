@@ -180,7 +180,8 @@ module tb_abc_critical;
         err("img_mem bank1: write and read of one address");
       if (dut.tile_start && !dut.img_loaded) early_tiles = early_tiles + 1;
 
-      // ---- S6 hazards: output macro
+      // ---- S6 hazards: output buffer
+`ifdef OVERLAPPED
       if (dut.u_out_buf.wr_valid === 1'b1 && dut.u_out_buf.issue === 1'b1 &&
           {dut.u_out_buf.wr_bank, dut.u_out_buf.ox, dut.u_out_buf.bh} ===
           {dut.u_out_buf.rd_bank, dut.u_out_buf.rcol, dut.u_out_buf.ro[2]})
@@ -190,6 +191,14 @@ module tb_abc_critical;
         if (dut.u_out_buf.wr_bank === dut.u_out_buf.rd_bank) err("out_buf: write into the streaming band");
       end
       if (dut.u_ctrl_job.st === 3'd5) bwait_cnt = bwait_cnt + 1;
+`else
+      if (dut.u_out_buf.wr_valid === 1'b1 && (dut.u_out_buf.rd_act === 1'b1 || dut.u_out_buf.pv_r === 1'b1))
+        err("out_buf: write collides with active read");
+      if (dut.u_out_buf.rd_act === 1'b1 && dut.u_tile_feeder.busy === 1'b1)
+        ov_cnt = ov_cnt + 1;
+      if (dut.u_ctrl_job.st === 3'd5 || dut.drain_pend_r === 1'b1)
+        bwait_cnt = bwait_cnt + 1;
+`endif
     end
   end
 

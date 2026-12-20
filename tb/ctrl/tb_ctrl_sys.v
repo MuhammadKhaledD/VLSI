@@ -144,7 +144,11 @@ module tb_ctrl_sys;
                 s5_early_tiles = s5_early_tiles + 1;
             if (dut.u_out_buf.rd_act && dut.u_tile_feeder.busy)
                 s6_overlap_cycles = s6_overlap_cycles + 1;
+`ifdef OVERLAPPED
             if (dut.u_ctrl_job.st == 3'd5)
+`else
+            if (dut.u_ctrl_job.st == 3'd5 || dut.drain_pend_r)
+`endif
                 s6_bwait_cycles = s6_bwait_cycles + 1;
         end
     end

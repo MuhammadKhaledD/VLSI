@@ -1,28 +1,19 @@
 // ============================================================================
-// kern_mem.v  --  kernel weight memory wrapper (Verilog-2005)
+// kern_mem.v  --  kernel weight memory, latch-based SCM (Verilog-2005)
 //
-// One sky130_sram_1kbyte_1rw1r_32x256_8 macro (256 x 32 b).  The kernel is
-// stored exactly as it arrives from in_unpack: K*K weights, row-major, packed
-// 4 per word (weight w in word w/4, byte w%4), so weight index
-//     idx = kr*K + kc      (0 .. K*K-1 <= 255)
-// is simply {word = idx[7:2], byte = idx[1:0]}.  K*K <= 256 gives <= 64 words.
-// The packed stream needs no re-alignment: only the last word may be partial
-// (wr_be = 4'b0001 for odd K), and the byte mask is passed on as wmask.
+// Replaces the 1 KB sky130_sram_1kbyte_1rw1r_32x256_8 macro (190,713 um2,
+// 1.48 mW clock-pin power) with a 64 x 32-bit latch-based standard-cell memory
+// (2,048 sky130_fd_sc_hd__dlxtp_1 + 64 dlclkp_4 per-word clock gates: ~44k um2,
+// ~0.58 mW vectorless @ 13 ns).
 //
-// One port only: writes and reads both use macro port 0 (1rw); port 1 is
-// unused and its clock is tied low.  The two never overlap: the feeder reads
-// weights only after `loaded` (ctrl_job starts no tile before kern_loaded), and
-// the next job's kernel is written only after that job is accepted, which is
-// after the current job's done.  A port whose clock does not toggle draws no
-// clock-pin power (the .lib charges that energy on every edge, selected or not).
+// Write path: 1-cycle registered stage (wr_en_q, waddr_q, wr_data_q) launched
+// on posedge clk, captured by the target word's dlxtp_1 latches during the
+// high phase of clk in the following cycle (full half-cycle setup & hold
+// margin; dlclkp_1 gates off the 63 idle words).  wr_be is unused because
+// K*K <= 256 bytes and tile_feeder never reads past K*K-1.
 //
-// Write (from in_unpack): auto-incrementing word address, 0 on job_start.
-//   wr_ready is always 1.
-//   `loaded` goes high the cycle after the last word (wr_last) was accepted.
-// Read (for tile_feeder), macro port 0 with web0 = 1:
-//   rd_req / rd_idx are sampled at edge E0; rd_valid is high in the cycle after
-//   E0 and rd_wgt = selected byte of the macro output, valid before edge E1
-//   (the consumer samples rd_valid / rd_wgt at E1).  One read per cycle.
+// Read path: identical 1-cycle latency to the SRAM version (rd_req / rd_idx
+// sampled at edge E0; rd_valid and rd_wgt valid before edge E1).
 // ============================================================================
 `ifndef ACCEL_DEFS_VH
 `include "accel_defs.vh"
@@ -47,31 +38,55 @@ module kern_mem (
     output wire                 loaded
 );
 
-    reg [7:0] waddr;
-    reg       loaded_r;
-    reg       rd_v;
-    reg [1:0] sel_q;
+    reg [5:0]  waddr;
+    reg        loaded_r;
+    reg        rd_v;
+    reg [7:0]  rd_wgt_r;
+
+    // 1-cycle write pipeline for glitch-free latch capture
+    reg        wr_en_q;
+    reg [5:0]  waddr_q;
+    reg [31:0] wr_data_q;
 
     assign wr_ready = 1'b1;
     wire wr_en = wr_valid & wr_ready;
+    wire _unused_be = |wr_be;
 
-    // shared port 0: a write (load) or a read (feed), never both in one cycle
-    wire [7:0]         p0_addr = wr_en ? waddr : {2'b00, rd_idx[7:2]};
-    wire [`WORD_W-1:0] dout0;
-
-    sky130_sram_1kbyte_1rw1r_32x256_8 u_sram (
-        .clk0   (clk),
-        .csb0   (~(wr_en | rd_req)),
-        .web0   (~wr_en),
-        .wmask0 (wr_be),
-        .addr0  (p0_addr),
-        .din0   (wr_data),
-        .dout0  (dout0),
-        .clk1   (1'b0),              // port 1 unused: clock tied low
-        .csb1   (1'b1),
-        .addr1  (8'd0),
-        .dout1  ()
-    );
+`ifdef SYNTHESIS
+    // Negative-phase clock: dlclkp_1 samples en_w during clk==1 and opens gclk_w
+    // during clk==0 (6.5..13.0 ns). wr_data_q arrives at ~1 ns, so there is zero
+    // time borrowing (positive setup & hold slack in OpenSTA, no resizer loop).
+    wire clk_n = ~clk;
+    wire [31:0] mem [0:63];
+    genvar w, b;
+    generate
+        for (w = 0; w < 64; w = w + 1) begin : g_w
+            wire en_w = wr_en_q & (waddr_q == w[5:0]);
+            wire gclk_w;
+            (* keep *) sky130_fd_sc_hd__dlclkp_4 u_icg (
+                .CLK  (clk_n),
+                .GATE (en_w),
+                .GCLK (gclk_w)
+            );
+            for (b = 0; b < 32; b = b + 1) begin : g_b
+                (* keep *) sky130_fd_sc_hd__dlxtp_1 u_lat (
+                    .GATE (gclk_w),
+                    .D    (wr_data_q[b]),
+                    .Q    (mem[w][b])
+                );
+            end
+        end
+    endgenerate
+    wire [31:0] rword = mem[rd_idx[7:2]];
+`else
+    reg [31:0] mem [0:63];
+    integer i;
+    always @* begin
+        if (!clk && wr_en_q)
+            mem[waddr_q] = wr_data_q;
+    end
+    wire [31:0] rword = mem[rd_idx[7:2]];
+`endif
 
 `ifndef SYNTHESIS
     always @(posedge clk) begin
@@ -82,27 +97,39 @@ module kern_mem (
 
     always @(`ACCEL_RST_SENS) begin
         if (!rst_n) begin
-            waddr    <= 8'd0;
+            waddr    <= 6'd0;
             loaded_r <= 1'b0;
             rd_v     <= 1'b0;
+            wr_en_q  <= 1'b0;
+            waddr_q  <= 6'd0;
         end else begin
-            rd_v <= rd_req;
+            rd_v    <= rd_req;
+            wr_en_q <= wr_en;
+            if (wr_en) waddr_q <= waddr;
             if (job_start) begin
-                waddr    <= 8'd0;
+                waddr    <= 6'd0;
                 loaded_r <= 1'b0;
             end else if (wr_en) begin
-                waddr <= waddr + 8'd1;
+                waddr <= waddr + 6'd1;
                 if (wr_last) loaded_r <= 1'b1;
             end
         end
     end
 
-    always @(posedge clk) sel_q <= rd_idx[1:0];
+    always @(posedge clk) begin
+        if (wr_en) wr_data_q <= wr_data;
+        if (rd_req) begin
+            case (rd_idx[1:0])
+                2'd0: rd_wgt_r <= rword[7:0];
+                2'd1: rd_wgt_r <= rword[15:8];
+                2'd2: rd_wgt_r <= rword[23:16];
+                2'd3: rd_wgt_r <= rword[31:24];
+            endcase
+        end
+    end
 
     assign rd_valid = rd_v;
-    assign rd_wgt   = (sel_q == 2'd0) ? dout0[7:0]   :
-                      (sel_q == 2'd1) ? dout0[15:8]  :
-                      (sel_q == 2'd2) ? dout0[23:16] : dout0[31:24];
+    assign rd_wgt   = rd_wgt_r;
     assign loaded   = loaded_r;
 
 endmodule
