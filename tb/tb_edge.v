@@ -355,15 +355,24 @@ module tb_edge;
                         fail("image read row >= rows_avail (not yet written)");
                     if (dut.img_rq_y[6*ci +: 6] >= dut.u_tile_feeder.n_q)
                         fail("read row >= N");
-                    if (dut.img_rq_y[6*ci +: 6] >=
-                        dut.u_tile_feeder.oy0_q + ci + dut.u_tile_feeder.k_q)
-                        fail("read row >= oy0 + c + K");
                     if ({dut.img_rq_wx[4*ci +: 4], 2'b00} >= dut.u_tile_feeder.n_q)
                         fail("read word starts beyond column N");
                 end
             end
         end
     end
+
+    // a column reads only rows of its window, y0 .. y0 + K - 1 (the feeder's c_ylim): y0 = oy0 + c,
+    // or the column's row in a packed last band; the shadow lane reads rows y0 + 1 .. y0 + K - 1
+    genvar gr;
+    generate
+        for (gr = 0; gr < 8; gr = gr + 1) begin : g_rbound
+            always @(posedge clk)
+                if (rst_n === 1'b1 && dut.img_rq_valid[gr] === 1'b1 &&
+                    {1'b0, dut.img_rq_y[6*gr +: 6]} > dut.u_tile_feeder.g_col[gr].c_ylim)
+                    fail("read row > the column's last window row (y0 + K - 1)");
+        end
+    endgenerate
 
     // ---- speculative reads that land on a word that is still needed -------------
     genvar gi;
