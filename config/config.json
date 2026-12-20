@@ -47,14 +47,14 @@
       "instances": {
         "u_kern_mem.u_sram": {
           "location": [
-            80,
+            2040,
             80
           ],
           "orientation": "N"
         },
         "u_out_buf.u_sram": {
           "location": [
-            80,
+            2040,
             660
           ],
           "orientation": "N"
@@ -79,14 +79,14 @@
       "instances": {
         "u_img_mem.u_bank0": {
           "location": [
-            740,
+            80,
             80
           ],
           "orientation": "N"
         },
         "u_img_mem.u_bank1": {
           "location": [
-            740,
+            80,
             660
           ],
           "orientation": "N"
@@ -107,7 +107,8 @@
     2580,
     1380
   ],
-  "PL_TARGET_DENSITY_PCT": 40,
+  "PL_TARGET_DENSITY_PCT": 50,
+  "IO_EXCLUDE_PIN_REGION": ["left:*", "right:*", "top:0-820", "top:2000-2600", "bottom:0-820", "bottom:2000-2600"],
   "PDN_MACRO_CONNECTIONS": [
     "u_kern_mem.u_sram vccd1 vssd1 vccd1 vssd1",
     "u_out_buf.u_sram vccd1 vssd1 vccd1 vssd1",
@@ -123,6 +124,7 @@
   "RUN_POST_GPL_DESIGN_REPAIR": true,
   "DESIGN_REPAIR_MAX_WIRE_LENGTH": 800,
   "CTS_CLK_MAX_WIRE_LENGTH": 400,
+  "CTS_APPLY_NDR": "none",
   "RUN_POST_GRT_DESIGN_REPAIR": true,
   "GRT_DESIGN_REPAIR_MAX_WIRE_LENGTH": 800,
   "DRT_THREADS": 6,
